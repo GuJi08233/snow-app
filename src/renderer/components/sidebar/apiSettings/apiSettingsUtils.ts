@@ -89,6 +89,11 @@ export const extractResponsesServiceTierFromConfigJson = (
   return value === true ? "fast" : "";
 };
 
+/** 读取流式传输开关（snowcfg.supportsStream，缺省视为开启以保持向后兼容） */
+export const extractSupportsStreamFromConfigJson = (
+  configJson: string,
+): boolean => readSnowcfg(configJson).supportsStream !== false;
+
 /** 读取 Responses WebSocket 开关（snowcfg.responsesWebSocket，默认关闭） */
 export const extractResponsesWebSocketFromConfigJson = (
   configJson: string,
@@ -300,6 +305,7 @@ export function apiConfigToForm(config: ApiConfigRecord): ApiConfigFormData {
     advancedModel: config.advancedModel || "",
     basicModel: config.basicModel || "",
     isActive: config.isActive,
+    supportsStream: extractSupportsStreamFromConfigJson(config.configJson),
     supportsVision: config.supportsVision,
     visionBaseUrl: config.visionBaseUrl || "",
     visionApiKey: config.visionApiKey || "",
@@ -428,6 +434,7 @@ export const emptyApiConfigForm = (
   advancedModel: "",
   basicModel: "",
   isActive: active,
+  supportsStream: true,
   supportsVision: true,
   visionBaseUrl: "",
   visionApiKey: "",
@@ -508,6 +515,7 @@ export function toApiConfigPayload(
       requestMethod,
       advancedModel,
       basicModel,
+      supportsStream: data.supportsStream,
       supportsVision: data.supportsVision,
       maxContextTokens:
         parseOptionalInteger(data.maxContextTokens) ?? undefined,

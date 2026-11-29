@@ -378,6 +378,91 @@ pub(super) fn process_interactions_sse_event_block(
     }
 }
 
+/// Process a complete non-streaming Google Interactions JSON body.
+/// Falls back to SSE block splitting if a gateway ignored `stream: false`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn process_interactions_non_streaming_body(
+    body: &str,
+    content_chunks: &mut Vec<String>,
+    thinking_chunks: &mut Vec<String>,
+    tool_calls: &mut InteractionsToolCallState,
+    response_id: &mut String,
+    response_model: &mut String,
+    response_status: &mut String,
+    token_usage: &mut ChatTokenUsage,
+    tool_args_delta: &mut String,
+    step_text: &mut InteractionsStepTextState,
+    stream_finished: &mut bool,
+    provider_failure: &mut Option<InteractionsProviderFailure>,
+) {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+
+    if let Ok(event) = serde_json::from_str::<Value>(trimmed) {
+        if event.is_object() {
+            let result = process_interactions_event(
+                &event,
+                None,
+                content_chunks,
+                thinking_chunks,
+                tool_calls,
+                response_id,
+                response_model,
+                response_status,
+                token_usage,
+                tool_args_delta,
+                step_text,
+                stream_finished,
+            );
+            if let Err(failure) = result {
+                *response_status = String::from("failed");
+                *stream_finished = true;
+                tool_calls.clear();
+                *provider_failure = Some(failure);
+                return;
+            }
+            let interaction = event.get("interaction").unwrap_or(&event);
+            if !*stream_finished
+                && (interaction.get("outputs").is_some()
+                    || interaction.get("steps").is_some()
+                    || event.get("candidates").is_some()
+                    || event.get("text").is_some())
+            {
+                if let Some(failure) = finish_interaction(
+                    tool_calls,
+                    response_status,
+                    stream_finished,
+                    "completed",
+                    None,
+                ) {
+                    *provider_failure = Some(failure);
+                }
+            }
+            return;
+        }
+    }
+
+    crate::api::sse::split_sse_blocks(body, |block| {
+        process_interactions_sse_event_block(
+            block,
+            content_chunks,
+            thinking_chunks,
+            tool_calls,
+            response_id,
+            response_model,
+            response_status,
+            token_usage,
+            tool_args_delta,
+            step_text,
+            stream_finished,
+            provider_failure,
+        );
+        *stream_finished
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 fn process_interactions_event(
     event: &Value,
@@ -488,6 +573,7 @@ fn terminal_status(status: Option<&str>) -> Option<&str> {
         Some("completed") | Some("succeeded") | Some("finished") | Some("requires_action") => {
             Some("completed")
         }
+        Some("incomplete") => Some("incomplete"),
         Some("failed") | Some("error") => Some("failed"),
         Some("cancelled") | Some("canceled") => Some("cancelled"),
         _ => None,
@@ -514,7 +600,10 @@ fn interaction_terminal<'a>(
         }
     }
 
-    if event.get("interaction").is_none() && event.get("steps").is_none() {
+    if event.get("interaction").is_none()
+        && event.get("steps").is_none()
+        && event.get("outputs").is_none()
+    {
         return None;
     }
     terminal_status(interaction.get("status").and_then(Value::as_str))
@@ -537,6 +626,10 @@ fn finish_interaction(
         }
         "completed" => {
             *response_status = String::from("completed");
+            None
+        }
+        "incomplete" => {
+            *response_status = String::from("incomplete");
             None
         }
         "cancelled" => {
@@ -690,11 +783,19 @@ fn process_steps_array(
     thinking_chunks: &mut Vec<String>,
     tool_calls: &mut InteractionsToolCallState,
 ) {
-    let Some(steps) = value.get("steps").and_then(Value::as_array) else {
+    let (is_outputs, steps) = if let Some(steps) = value.get("steps").and_then(Value::as_array) {
+        (false, steps)
+    } else if let Some(outputs) = value.get("outputs").and_then(Value::as_array) {
+        (true, outputs)
+    } else {
         return;
     };
     for (position, step) in steps.iter().enumerate() {
-        let step_id = step_id_from(step.get("index").and_then(Value::as_u64), step);
+        let index = step
+            .get("index")
+            .and_then(Value::as_u64)
+            .or_else(|| is_outputs.then_some(position as u64));
+        let step_id = step_id_from(index, step);
         process_step_content(step, &step_id, step_text, content_chunks, thinking_chunks);
         if is_function_call(step) {
             let index = step
@@ -728,6 +829,22 @@ fn process_step_content(
             if !step_text.is_echo(step_id, true, thought.len()) {
                 step_text.record_full(step_id, true, thought.len());
                 thinking_chunks.push(thought.to_string());
+            }
+        }
+    }
+    if matches!(step_type, "thought" | "thinking") {
+        if let Some(summary) = step.get("summary").and_then(Value::as_array) {
+            let mut combined = String::new();
+            for item in summary {
+                if let Some(text) = item.get("text").and_then(Value::as_str) {
+                    combined.push_str(text);
+                } else if let Some(text) = item.as_str() {
+                    combined.push_str(text);
+                }
+            }
+            if !combined.is_empty() && !step_text.is_echo(step_id, true, combined.len()) {
+                step_text.record_full(step_id, true, combined.len());
+                thinking_chunks.push(combined);
             }
         }
     }
@@ -1064,5 +1181,202 @@ fn extract_interactions_token_usage(usage: &Value, token_usage: &mut ChatTokenUs
     );
     if cached > 0 {
         token_usage.cache_read_input_tokens = cached;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::interactions::payload::resolve_interactions_endpoint;
+    use crate::storage::ApiConfigRecord;
+
+    fn test_interactions_config(config_json: &str) -> ApiConfigRecord {
+        ApiConfigRecord {
+            id: "1".into(),
+            profile_name: "p".into(),
+            display_name: "p".into(),
+            is_active: true,
+            base_url: "https://generativelanguage.googleapis.com".into(),
+            base_url_mode: "auto".into(),
+            api_key: "key1".into(),
+            request_method: "interactions".into(),
+            advanced_model: "gemini-2.5-flash".into(),
+            basic_model: "gemini-2.5-flash".into(),
+            supports_vision: true,
+            vision_base_url: String::new(),
+            vision_base_url_mode: "auto".into(),
+            vision_api_key: String::new(),
+            vision_request_method: "interactions".into(),
+            vision_model: String::new(),
+            max_context_tokens: None,
+            max_tokens: None,
+            stream_idle_timeout_sec: None,
+            enable_auto_compress: true,
+            auto_compress_threshold: None,
+            max_retries: None,
+            retry_base_delay_ms: None,
+            partial_retry_max_chars: None,
+            system_prompt_ids_json: String::new(),
+            custom_header_scheme_id: String::new(),
+            config_json: config_json.into(),
+            source: "manual".into(),
+            updated_at: String::new(),
+            sort_order: 0,
+        }
+    }
+
+    #[test]
+    fn interactions_endpoint_omits_alt_sse_when_non_streaming() {
+        let stream_cfg = test_interactions_config(r#"{"snowcfg":{"supportsStream":true}}"#);
+        let non_stream_cfg = test_interactions_config(r#"{"snowcfg":{"supportsStream":false}}"#);
+        assert_eq!(
+            resolve_interactions_endpoint(&stream_cfg, "key1"),
+            "https://generativelanguage.googleapis.com/v1beta/interactions?alt=sse&key=key1"
+        );
+        assert_eq!(
+            resolve_interactions_endpoint(&non_stream_cfg, "key1"),
+            "https://generativelanguage.googleapis.com/v1beta/interactions?key=key1"
+        );
+    }
+
+    #[test]
+    fn interactions_non_streaming_parses_outputs_thought_summary_and_tools() {
+        let body = r#"{
+            "id": "int_9",
+            "model": "gemini-2.5-flash",
+            "status": "completed",
+            "outputs": [
+                {"type": "thought", "summary": [{"type": "text", "text": "Step 1"}]},
+                {"type": "text", "text": "Answer text"},
+                {"type": "function_call", "id": "fc_1", "name": "open_file", "arguments": {"path": "x.ts"}}
+            ],
+            "usage": {"total_input_tokens": 30, "total_output_tokens": 12}
+        }"#;
+
+        let mut content = Vec::new();
+        let mut thinking = Vec::new();
+        let mut tool_calls = InteractionsToolCallState::default();
+        let mut id = String::new();
+        let mut model = String::new();
+        let mut status = String::from("in_progress");
+        let mut usage = ChatTokenUsage::default();
+        let mut tool_args = String::new();
+        let mut step_text = InteractionsStepTextState::default();
+        let mut finished = false;
+        let mut failure = None;
+
+        process_interactions_non_streaming_body(
+            body,
+            &mut content,
+            &mut thinking,
+            &mut tool_calls,
+            &mut id,
+            &mut model,
+            &mut status,
+            &mut usage,
+            &mut tool_args,
+            &mut step_text,
+            &mut finished,
+            &mut failure,
+        );
+
+        assert!(finished);
+        assert!(failure.is_none());
+        assert_eq!(id, "int_9");
+        assert_eq!(status, "completed");
+        assert_eq!(thinking.join(""), "Step 1");
+        assert_eq!(content.join(""), "Answer text");
+        assert_eq!(tool_calls.finalized_tool_calls().len(), 1);
+        assert_eq!(usage.input_tokens, 30);
+        assert_eq!(usage.output_tokens, 12);
+    }
+
+    #[test]
+    fn interactions_non_streaming_ignores_summary_on_non_thought_items() {
+        let body = r#"{
+            "id": "int_10",
+            "model": "gemini-2.5-flash",
+            "status": "completed",
+            "outputs": [
+                {"type": "text", "text": "Real answer", "summary": [{"text": "Not a thought"}]}
+            ],
+            "usage": {"total_input_tokens": 10, "total_output_tokens": 4, "total_cached_tokens": 8}
+        }"#;
+
+        let mut content = Vec::new();
+        let mut thinking = Vec::new();
+        let mut tool_calls = InteractionsToolCallState::default();
+        let mut id = String::new();
+        let mut model = String::new();
+        let mut status = String::from("in_progress");
+        let mut usage = ChatTokenUsage::default();
+        let mut tool_args = String::new();
+        let mut step_text = InteractionsStepTextState::default();
+        let mut finished = false;
+        let mut failure = None;
+
+        process_interactions_non_streaming_body(
+            body,
+            &mut content,
+            &mut thinking,
+            &mut tool_calls,
+            &mut id,
+            &mut model,
+            &mut status,
+            &mut usage,
+            &mut tool_args,
+            &mut step_text,
+            &mut finished,
+            &mut failure,
+        );
+
+        assert!(finished);
+        assert_eq!(content.join(""), "Real answer");
+        assert!(thinking.is_empty());
+        assert_eq!(usage.cache_read_input_tokens, 8);
+    }
+
+    #[test]
+    fn interactions_non_streaming_preserves_incomplete_status() {
+        let body = r#"{
+            "id": "int_11",
+            "model": "gemini-2.5-flash",
+            "status": "incomplete",
+            "outputs": [
+                {"type": "text", "text": "Truncated answer"}
+            ]
+        }"#;
+
+        let mut content = Vec::new();
+        let mut thinking = Vec::new();
+        let mut tool_calls = InteractionsToolCallState::default();
+        let mut id = String::new();
+        let mut model = String::new();
+        let mut status = String::from("in_progress");
+        let mut usage = ChatTokenUsage::default();
+        let mut tool_args = String::new();
+        let mut step_text = InteractionsStepTextState::default();
+        let mut finished = false;
+        let mut failure = None;
+
+        process_interactions_non_streaming_body(
+            body,
+            &mut content,
+            &mut thinking,
+            &mut tool_calls,
+            &mut id,
+            &mut model,
+            &mut status,
+            &mut usage,
+            &mut tool_args,
+            &mut step_text,
+            &mut finished,
+            &mut failure,
+        );
+
+        assert!(finished);
+        assert_eq!(status, "incomplete");
+        assert_eq!(content.join(""), "Truncated answer");
+        assert!(failure.is_none());
     }
 }

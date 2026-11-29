@@ -7,6 +7,7 @@ use crate::diagnostic as eprintln;
 use serde_json::Value;
 
 use crate::api::common::{push_trimmed_string, read_path_i64, read_string, truncate_utf8_safe};
+use crate::api::failure::ProviderFailure;
 use crate::storage::services::chat_conversations::ChatTokenUsage;
 
 /// Read the SSE content block index carried by start/stop/delta events.
@@ -54,6 +55,7 @@ pub(super) fn process_anthropic_sse_event_block(
     tool_args_delta: &mut String,
     tool_parse_errors: &mut Vec<String>,
     stream_finished: &mut bool,
+    failure: &mut Option<ProviderFailure>,
 ) {
     // Process each `data:` line independently as a separate SSE event.
     // This matches the TypeScript reference implementation where each line
@@ -114,6 +116,7 @@ pub(super) fn process_anthropic_sse_event_block(
                 "Anthropic stream event processing error (terminal provider error): {}",
                 process_error.reason
             );
+            *failure = Some(ProviderFailure::from_event(&event));
             *response_status = String::from("failed");
             *stream_finished = true;
             return;
@@ -159,6 +162,7 @@ pub(super) fn process_anthropic_sse_event_block(
                     "Anthropic stream event processing error (terminal provider error): {}",
                     process_error.reason
                 );
+                *failure = Some(ProviderFailure::from_event(&event));
                 *response_status = String::from("failed");
                 *stream_finished = true;
                 return;
@@ -197,6 +201,179 @@ pub fn apply_message_delta_usage(usage: &Value, token_usage: &mut ChatTokenUsage
     {
         token_usage.cache_read_input_tokens = cache_read;
     }
+}
+
+/// Process a complete non-streaming Anthropic Messages JSON body.
+/// Falls back to SSE block splitting if a gateway ignored `stream: false`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn process_anthropic_non_streaming_body(
+    body: &str,
+    content_chunks: &mut Vec<String>,
+    thinking_chunks: &mut Vec<String>,
+    content_blocks: &mut Vec<Value>,
+    block_positions_by_index: &mut HashMap<usize, usize>,
+    tool_input_json_by_index: &mut HashMap<usize, String>,
+    response_id: &mut String,
+    response_model: &mut String,
+    response_status: &mut String,
+    token_usage: &mut ChatTokenUsage,
+    tool_args_delta: &mut String,
+    tool_parse_errors: &mut Vec<String>,
+    stream_finished: &mut bool,
+    failure: &mut Option<ProviderFailure>,
+) {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Ok(event) = serde_json::from_str::<Value>(trimmed) {
+        if event.is_object() {
+            if let Err(process_error) = process_anthropic_event(
+                &event,
+                content_chunks,
+                thinking_chunks,
+                content_blocks,
+                block_positions_by_index,
+                tool_input_json_by_index,
+                response_id,
+                response_model,
+                response_status,
+                token_usage,
+                tool_args_delta,
+                tool_parse_errors,
+                stream_finished,
+            ) {
+                eprintln!(
+                    "Anthropic non-streaming response processing error: {}",
+                    process_error.reason
+                );
+                *failure = Some(ProviderFailure::from_event(&event));
+                *response_status = String::from("failed");
+                *stream_finished = true;
+            }
+            return;
+        }
+    }
+
+    crate::api::sse::split_sse_blocks(body, |block| {
+        process_anthropic_sse_event_block(
+            block,
+            content_chunks,
+            thinking_chunks,
+            content_blocks,
+            block_positions_by_index,
+            tool_input_json_by_index,
+            response_id,
+            response_model,
+            response_status,
+            token_usage,
+            tool_args_delta,
+            tool_parse_errors,
+            stream_finished,
+            failure,
+        );
+        *stream_finished
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_anthropic_complete_message(
+    message: &Value,
+    content_chunks: &mut Vec<String>,
+    thinking_chunks: &mut Vec<String>,
+    content_blocks: &mut Vec<Value>,
+    response_id: &mut String,
+    response_model: &mut String,
+    response_status: &mut String,
+    token_usage: &mut ChatTokenUsage,
+    tool_args_delta: &mut String,
+    tool_parse_errors: &mut Vec<String>,
+    stream_finished: &mut bool,
+) {
+    if let Some(id) = read_string(message, "id") {
+        *response_id = id;
+    }
+    if let Some(model) = read_string(message, "model") {
+        *response_model = model;
+    }
+    if let Some(usage) = message.get("usage").filter(|v| !v.is_null()) {
+        apply_message_start_usage(usage, token_usage);
+        apply_message_delta_usage(usage, token_usage);
+    }
+    if let Some(blocks) = message.get("content").and_then(Value::as_array) {
+        for (index, block) in blocks.iter().enumerate() {
+            let block_type = block
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            match block_type {
+                "text" => {
+                    content_blocks.push(block.clone());
+                    push_trimmed_string(block.get("text"), content_chunks);
+                }
+                "thinking" => {
+                    content_blocks.push(block.clone());
+                    push_trimmed_string(block.get("thinking"), thinking_chunks);
+                }
+                "redacted_thinking" => {
+                    content_blocks.push(block.clone());
+                }
+                "tool_use" => {
+                    // Normalize non-standard relay responses where `input` is a
+                    // JSON string or missing, while keeping valid objects
+                    // verbatim for byte-identical multi-turn cache replay.
+                    let mut normalized = block.clone();
+                    match block.get("input") {
+                        Some(Value::String(raw)) => match serde_json::from_str::<Value>(raw) {
+                            Ok(parsed) => {
+                                if let Some(object) = normalized.as_object_mut() {
+                                    object.insert("input".to_string(), parsed);
+                                }
+                            }
+                            Err(parse_err) => {
+                                let tool_name = block
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("unknown");
+                                tool_parse_errors.push(format!(
+                                    "tool={}, index={}, error={}, raw={}",
+                                    tool_name,
+                                    index,
+                                    parse_err,
+                                    truncate_utf8_safe(raw, 200)
+                                ));
+                            }
+                        },
+                        None | Some(Value::Null) => {
+                            if let Some(object) = normalized.as_object_mut() {
+                                object.insert("input".to_string(), serde_json::json!({}));
+                            }
+                        }
+                        _ => {}
+                    }
+                    if let Some(input) = normalized.get("input") {
+                        if let Ok(serialized) = serde_json::to_string(input) {
+                            tool_args_delta.push_str(&serialized);
+                        }
+                    }
+                    content_blocks.push(normalized);
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(stop_reason) = message
+        .get("stop_reason")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+    {
+        *response_status = if stop_reason == "end_turn" {
+            "completed".to_string()
+        } else {
+            stop_reason.to_string()
+        };
+    }
+    *stream_finished = true;
 }
 
 /// Process a single parsed Anthropic SSE event.
@@ -401,6 +578,21 @@ fn process_anthropic_event(
                 apply_message_delta_usage(usage, token_usage);
             }
         }
+        "message" => {
+            process_anthropic_complete_message(
+                event,
+                content_chunks,
+                thinking_chunks,
+                content_blocks,
+                response_id,
+                response_model,
+                response_status,
+                token_usage,
+                tool_args_delta,
+                tool_parse_errors,
+                stream_finished,
+            );
+        }
         "error" => {
             let message = event
                 .get("error")
@@ -409,8 +601,159 @@ fn process_anthropic_event(
                 .unwrap_or("Anthropic stream failed");
             return Err(Error::from_reason(message.to_string()));
         }
-        _ => {}
+        _ => {
+            if event.get("error").is_some_and(|e| !e.is_null()) {
+                let message = event
+                    .get("error")
+                    .and_then(|e| e.get("message").or(Some(e)))
+                    .and_then(Value::as_str)
+                    .unwrap_or("Anthropic request failed");
+                return Err(Error::from_reason(message.to_string()));
+            }
+            if event.get("content").is_some_and(Value::is_array) {
+                process_anthropic_complete_message(
+                    event,
+                    content_chunks,
+                    thinking_chunks,
+                    content_blocks,
+                    response_id,
+                    response_model,
+                    response_status,
+                    token_usage,
+                    tool_args_delta,
+                    tool_parse_errors,
+                    stream_finished,
+                );
+            }
+        }
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anthropic_non_streaming_parses_blocks_usage_and_stop_reason() {
+        let body = r#"{
+            "id": "msg_01",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-4",
+            "content": [
+                {"type": "thinking", "thinking": "Plan first", "signature": "sig-abc"},
+                {"type": "text", "text": "Done."},
+                {"type": "tool_use", "id": "toolu_1", "name": "bash", "input": {"cmd": "ls"}}
+            ],
+            "stop_reason": "tool_use",
+            "usage": {
+                "input_tokens": 50,
+                "output_tokens": 25,
+                "cache_creation_input_tokens": 10,
+                "cache_read_input_tokens": 5
+            }
+        }"#;
+
+        let mut content = Vec::new();
+        let mut thinking = Vec::new();
+        let mut blocks = Vec::new();
+        let mut positions = HashMap::new();
+        let mut tool_inputs = HashMap::new();
+        let mut id = String::new();
+        let mut model = String::new();
+        let mut status = String::from("completed");
+        let mut usage = ChatTokenUsage::default();
+        let mut tool_args = String::new();
+        let mut parse_errors = Vec::new();
+        let mut finished = false;
+        let mut failure = None;
+
+        process_anthropic_non_streaming_body(
+            body,
+            &mut content,
+            &mut thinking,
+            &mut blocks,
+            &mut positions,
+            &mut tool_inputs,
+            &mut id,
+            &mut model,
+            &mut status,
+            &mut usage,
+            &mut tool_args,
+            &mut parse_errors,
+            &mut finished,
+            &mut failure,
+        );
+
+        assert!(finished);
+        assert!(failure.is_none());
+        assert_eq!(id, "msg_01");
+        assert_eq!(model, "claude-sonnet-4");
+        assert_eq!(status, "tool_use");
+        assert_eq!(thinking.join(""), "Plan first");
+        assert_eq!(content.join(""), "Done.");
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[0]["signature"], "sig-abc");
+        assert_eq!(usage.input_tokens, 50);
+        assert_eq!(usage.output_tokens, 25);
+        assert_eq!(usage.cache_creation_input_tokens, 10);
+        assert_eq!(usage.cache_read_input_tokens, 5);
+        assert!(tool_args.contains("\"cmd\":\"ls\""));
+    }
+
+    #[test]
+    fn anthropic_non_streaming_normalizes_string_and_missing_tool_use_inputs() {
+        let body = r#"{
+            "id": "msg_02",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-4",
+            "content": [
+                {"type": "tool_use", "id": "t1", "name": "read", "input": "{\"path\":\"a.rs\"}"},
+                {"type": "tool_use", "id": "t2", "name": "pwd"}
+            ],
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 10, "output_tokens": 5}
+        }"#;
+
+        let mut content = Vec::new();
+        let mut thinking = Vec::new();
+        let mut blocks = Vec::new();
+        let mut positions = HashMap::new();
+        let mut tool_inputs = HashMap::new();
+        let mut id = String::new();
+        let mut model = String::new();
+        let mut status = String::from("completed");
+        let mut usage = ChatTokenUsage::default();
+        let mut tool_args = String::new();
+        let mut parse_errors = Vec::new();
+        let mut finished = false;
+        let mut failure = None;
+
+        process_anthropic_non_streaming_body(
+            body,
+            &mut content,
+            &mut thinking,
+            &mut blocks,
+            &mut positions,
+            &mut tool_inputs,
+            &mut id,
+            &mut model,
+            &mut status,
+            &mut usage,
+            &mut tool_args,
+            &mut parse_errors,
+            &mut finished,
+            &mut failure,
+        );
+
+        assert!(finished);
+        assert!(failure.is_none());
+        assert!(parse_errors.is_empty());
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["input"], serde_json::json!({"path": "a.rs"}));
+        assert_eq!(blocks[1]["input"], serde_json::json!({}));
+    }
 }

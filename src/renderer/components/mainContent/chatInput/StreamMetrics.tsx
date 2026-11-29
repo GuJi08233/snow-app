@@ -12,6 +12,10 @@ export type StreamMetricsProps = {
   elapsedMs: number;
   /** TTFT captured from the run's first model iteration. */
   ttftMs: number;
+  /** 是否处于非流式模式：非流式无增量 chunk，停用 2s 卡顿归零逻辑并改显示上次响应耗时。 */
+  isNonStreaming?: boolean;
+  /** 非流式模式下最近一次已完成响应的端到端耗时（毫秒）。 */
+  lastResponseMs?: number;
   /** Wall-clock timestamp (Date.now()) captured once when an agent loop
    *  starts, sourced from the active conversation session state. Drives the
    *  accumulating elapsed timer so it survives conversation switches between
@@ -63,13 +67,16 @@ export const StreamMetrics = memo(
     tokenCount,
     elapsedMs,
     ttftMs,
+    isNonStreaming = false,
+    lastResponseMs = 0,
     startedAt,
     isPaused,
     onPause,
     onResume,
   }: StreamMetricsProps): React.JSX.Element => {
     const { t } = useI18n();
-    const hasTtft = typeof ttftMs === "number" && ttftMs > 0;
+    const latencyMs = isNonStreaming ? lastResponseMs : ttftMs;
+    const hasLatency = typeof latencyMs === "number" && latencyMs > 0;
     const isActive = typeof startedAt === "number" && startedAt > 0;
 
     // Derive the accumulated elapsed time purely from `startedAt`. The anchor
@@ -104,7 +111,9 @@ export const StreamMetrics = memo(
     }, [tokenCount, startedAt]);
 
     const hasTokens = tokenCount > 0;
+    // 非流式下整段响应返回前不会收到增量 chunk，不适用流式 2 秒无新 token 的卡顿归零判定。
     const isStalled =
+      !isNonStreaming &&
       isActive &&
       hasTokens &&
       Date.now() - lastTokenChangeRef.current.at >= STALL_THRESHOLD_MS;
@@ -118,6 +127,23 @@ export const StreamMetrics = memo(
     const pauseLabel = isPaused
       ? t("chat.streamMetrics.resume")
       : t("chat.streamMetrics.pause");
+    const latencyTitle = isNonStreaming
+      ? t("chat.streamMetrics.responseTimeTitle", {
+          defaultValue: "Last response time (non-streaming)",
+        })
+      : t("chat.streamMetrics.ttftTitle");
+    const tokensTitle = isNonStreaming
+      ? t("chat.streamMetrics.nonStreamTokensTitle", {
+          defaultValue:
+            "Cumulative output tokens (non-streaming, updated after each response)",
+        })
+      : t("chat.streamMetrics.tokensTitle");
+    const tpsTitle = isNonStreaming
+      ? t("chat.streamMetrics.nonStreamTpsTitle", {
+          defaultValue:
+            "Average output speed (non-streaming, based on model response duration)",
+        })
+      : t("chat.streamMetrics.tpsTitle");
 
     return (
       <span className="stream-metrics">
@@ -156,16 +182,16 @@ export const StreamMetrics = memo(
           </span>
         </Tooltip>
         <span className="stream-metrics-sep" />
-        <Tooltip content={t("chat.streamMetrics.ttftTitle")}>
+        <Tooltip content={latencyTitle}>
           <span className="stream-metrics-metric stream-metrics-ttft">
             <Clock size={11} className="stream-metrics-icon" />
             <span className="stream-metrics-value">
-              {hasTtft ? formatTtft(ttftMs) : "--"}
+              {hasLatency ? formatTtft(latencyMs) : "--"}
             </span>
           </span>
         </Tooltip>
         <span className="stream-metrics-sep" />
-        <Tooltip content={t("chat.streamMetrics.tokensTitle")}>
+        <Tooltip content={tokensTitle}>
           <span
             className={`stream-metrics-metric stream-metrics-tokens${
               hasTokens ? " is-active" : ""
@@ -179,7 +205,7 @@ export const StreamMetrics = memo(
           </span>
         </Tooltip>
         <span className="stream-metrics-sep" />
-        <Tooltip content={t("chat.streamMetrics.tpsTitle")}>
+        <Tooltip content={tpsTitle}>
           <span
             className={`stream-metrics-metric stream-metrics-tps${
               hasTps ? " is-active" : ""

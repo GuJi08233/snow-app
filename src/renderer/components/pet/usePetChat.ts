@@ -62,7 +62,7 @@ export function usePetChat(labels: PetChatLabels | null): PetChatController {
     return bridge.onChatChunk(({ requestId, contentDelta }) => {
       setMessages((previous) =>
         previous.map((message) =>
-          message.id === `${requestId}-a`
+          message.id === `${requestId}-a` && message.status === "streaming"
             ? { ...message, content: message.content + contentDelta }
             : message,
         ),

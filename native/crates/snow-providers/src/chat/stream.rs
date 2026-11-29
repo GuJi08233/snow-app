@@ -11,8 +11,8 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::api::common::{
-    emit_stream_chunk as emit_chat_completion_stream_chunk, emit_tool_args_probe,
-    inject_custom_headers, truncate_utf8_safe, ThinkingStreamTracker,
+    emit_non_streaming_chunks, emit_stream_chunk as emit_chat_completion_stream_chunk,
+    emit_tool_args_probe, inject_custom_headers, truncate_utf8_safe, ThinkingStreamTracker,
 };
 use crate::api::common::StreamSink;
 use crate::api::responses::ResponsesApiStreamChunk;
@@ -24,10 +24,10 @@ use crate::api::retry::{
 };
 use crate::api::oauth::plugin::response as plugin_response;
 use crate::api::request_proxy;
-use crate::api::sse::{read_sse_stream_until_terminal, SseStreamEnd};
+use crate::api::sse::{read_non_streaming_body, read_sse_stream_until_terminal, SseStreamEnd};
 use crate::storage::services::chat_conversations::ChatTokenUsage;
 
-pub(super) struct ChatCompletionStreamResult {
+pub(crate) struct ChatCompletionStreamResult {
     pub id: String,
     pub content: String,
     pub thinking: String,
@@ -47,7 +47,7 @@ pub(super) struct ChatCompletionStreamResult {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn collect_chat_completions_stream(
+pub(crate) async fn collect_chat_completions_stream(
     client: &reqwest::Client,
     database_path: PathBuf,
     endpoint: &str,
@@ -62,6 +62,10 @@ pub(super) async fn collect_chat_completions_stream(
 ) -> Result<ChatCompletionStreamResult> {
     let payload = request_proxy::transform_request("chat", payload).await;
     tool_guard.validate(&payload)?;
+    let is_streaming = payload
+        .get("stream")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
     let mut attempt: u32 = 0;
     let mut stream_token_count: usize = 0;
     let mut thinking_tracker = ThinkingStreamTracker::default();
@@ -376,18 +380,70 @@ pub(super) async fn collect_chat_completions_stream(
             }};
         }
 
-        let stream_end = read_sse_stream_until_terminal(
-            &mut stream,
-            &mut byte_buffer,
-            cancel_token,
-            timeouts.first_byte(),
-            timeouts.idle(),
-            |event_block| {
-                process_event_block!(event_block);
-                stream_finished
-            },
-        )
-        .await;
+        let stream_end = if is_streaming {
+            read_sse_stream_until_terminal(
+                &mut stream,
+                &mut byte_buffer,
+                cancel_token,
+                timeouts.first_byte(),
+                timeouts.idle(),
+                |event_block| {
+                    process_event_block!(event_block);
+                    stream_finished
+                },
+            )
+            .await
+        } else {
+            read_non_streaming_body(
+                &mut stream,
+                cancel_token,
+                timeouts.first_byte(),
+                timeouts.idle(),
+                |body| {
+                    let content_start_index = content_chunks.len();
+                    let thinking_start_index = thinking_chunks.len();
+                    let mut tool_args_delta = String::new();
+                    super::event::process_chat_non_streaming_body(
+                        body,
+                        &mut content_chunks,
+                        &mut thinking_chunks,
+                        &mut tool_calls,
+                        &mut tool_call_positions_by_index,
+                        &mut response_id,
+                        &mut response_model,
+                        &mut response_status,
+                        &mut token_usage,
+                        &mut tool_args_delta,
+                        &mut stream_finished,
+                        &mut finish_reason_seen,
+                        &mut failure,
+                    );
+                    let content_delta = content_chunks[content_start_index..].join("");
+                    let thinking_delta = thinking_chunks[thinking_start_index..].join("");
+                    // 非流式无首字延迟概念：避免把整次生成耗时混入 TTFT 统计（总耗时通过 elapsed_ms / total_duration_ms 传递）。
+                    let elapsed_ms = stream_start.elapsed().as_millis() as i64;
+                    emit_non_streaming_chunks(
+                        on_chunk,
+                        content_delta,
+                        thinking_delta,
+                        &mut stream_token_count,
+                        &mut thinking_tracker,
+                        elapsed_ms,
+                        0,
+                    );
+                    emit_tool_args_probe(
+                        on_chunk,
+                        &mut stream_token_count,
+                        &thinking_tracker,
+                        &tool_args_delta,
+                        elapsed_ms,
+                        0,
+                    );
+                    stream_finished
+                },
+            )
+            .await
+        };
 
         if matches!(&stream_end, SseStreamEnd::Cancelled) {
             response_status = String::from("cancelled");

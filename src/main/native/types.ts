@@ -2037,6 +2037,12 @@ export type ResponsesApiResult = {
   failureReason?: string | null;
   /** 失败终态分类（仅 `status=error` 时存在）。 */
   failureKind?: ResponseFailureKind | (string & {}) | null;
+  /** 本次模型请求的端到端耗时（毫秒）。 */
+  totalDurationMs?: number | null;
+  /** 本次请求是否以流式传输执行；`false` 表示非流式请求。 */
+  isStreaming?: boolean | null;
+  /** 本次响应的输出 token 估算值（优先为 provider 返回的 outputTokens）。 */
+  streamTokenCount?: number | null;
 };
 
 export type ManualToolExchangeRequest = {

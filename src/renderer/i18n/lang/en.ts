@@ -2822,11 +2822,15 @@ export const en = {
   "settings.apiModelOverridesRemove": "Remove override",
   "settings.apiModelOverridesFetch": "Fill from model catalog",
   "settings.apiModelOverridesFetched": "Filled from the model catalog.",
-  "settings.apiModelOverridesFetchFailed": "No parameters found for this model.",
+  "settings.apiModelOverridesFetchFailed":
+    "No parameters found for this model.",
   "settings.apiToolResultTokenLimit": "Tool result limit",
   "settings.apiToolResultTokenLimitHint":
     "Limits each text tool result to this percentage of the model context. Image results and image reads are not limited.",
   "settings.apiSetActive": "Enable profile",
+  "settings.apiSupportsStream": "Supports streaming",
+  "settings.apiSupportsStreamHint":
+    "When enabled, LLM requests stream responses incrementally (SSE / WebSocket). Disable to use non-streaming single-response JSON requests.",
   "settings.apiSupportsVision": "Supports vision",
   "settings.apiVisionBaseUrl": "Vision Base URL",
   "settings.apiVisionApiKey": "Vision API key",
@@ -2843,11 +2847,16 @@ export const en = {
   "settings.apiVisionMaxConcurrencyHint":
     "Maximum number of images analyzed in parallel when describing attachments. Defaults to 8 when empty (1-8).",
   "settings.apiStreamIdleTimeout": "Stream idle timeout (s)",
+  "settings.apiRequestTimeout": "Request timeout (s)",
+  "settings.apiRequestTimeoutHint":
+    "Maximum wait time for a non-streaming response. Defaults to 300s when empty.",
   "settings.apiMaxRetries": "Max retries",
   "settings.apiRetryBaseDelayMs": "Retry delay (ms)",
   "settings.apiRetryBaseDelayMsHint":
     "Set 0 for exponential backoff (3s base, doubling, capped at 30s); a value above 0 waits that fixed interval before every retry.",
   "settings.apiPartialRetryMaxChars": "Partial output keep threshold (chars)",
+  "settings.apiPartialRetryNonStreamHint":
+    "Only applies to mid-stream interruptions; inactive when streaming is disabled.",
   "settings.apiEnableAutoCompress": "Enable auto compress",
   "settings.apiAutoCompressThreshold": "Auto compress threshold",
   "settings.apiAutoCompressThresholdNeedMaxContext":
@@ -3443,7 +3452,8 @@ export const en = {
   "settings.mcpBuiltinRefresh": "Refresh built-in MCP",
   "settings.mcpBuiltinProjectOptIn": "Must also be enabled per project",
   "settings.mcpImagegenNotConfigured": "No image generation channel configured",
-  "settings.mcpToolSearchNoPlugins": "No tool plugins or deferred servers enabled in this scope",
+  "settings.mcpToolSearchNoPlugins":
+    "No tool plugins or deferred servers enabled in this scope",
   "settings.mcpGlobalListTitle": "Global MCP servers",
   "settings.mcpProjectListTitle": "Project MCP servers",
   "settings.mcpGlobalTabInfo":
@@ -5669,8 +5679,13 @@ export const en = {
   "chat.streamMetrics.resume": "Resume",
   "chat.streamMetrics.elapsedTitle": "Elapsed time",
   "chat.streamMetrics.ttftTitle": "TTFT (time to first token)",
+  "chat.streamMetrics.responseTimeTitle": "Last response time (non-streaming)",
   "chat.streamMetrics.tokensTitle": "Cumulative output tokens",
+  "chat.streamMetrics.nonStreamTokensTitle":
+    "Cumulative output tokens (non-streaming, updated after each response)",
   "chat.streamMetrics.tpsTitle": "Output speed (tokens per second)",
+  "chat.streamMetrics.nonStreamTpsTitle":
+    "Average output speed (non-streaming, based on model response duration)",
   "chat.retrying": "Retrying",
   "chat.retryWaiting": "Waiting to retry",
   "chat.retryAwaitingResponse": "Awaiting response",

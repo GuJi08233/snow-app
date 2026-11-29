@@ -7,7 +7,8 @@ use napi::bindgen_prelude::*;
 use serde_json::{json, Value};
 
 use crate::api::config::{
-    effective_max_tokens, normalize_base_url, resolve_sdk_api_base_url, DEFAULT_OPENAI_BASE_URL,
+    config_json_supports_stream, effective_max_tokens, normalize_base_url,
+    resolve_sdk_api_base_url, DEFAULT_OPENAI_BASE_URL,
 };
 use crate::api::conversation::parse_chat_message_content;
 use crate::api::conversation::tool_messages::{
@@ -37,23 +38,38 @@ pub fn resolve_interactions_endpoint(api_config: &ApiConfigRecord, api_key: &str
         resolve_sdk_api_base_url(&base_url, &api_config.base_url_mode)
     };
 
+    let supports_stream = config_json_supports_stream(&api_config.config_json);
     let base_trimmed = resolved_base.trim_end_matches('/');
-    let mut url = if base_trimmed.ends_with("/interactions") {
-        format!("{base_trimmed}?alt=sse")
+    if api_config.base_url_mode == "endpoint" && base_trimmed.contains("/interactions") {
+        let mut url = base_trimmed.to_string();
+        if !api_key.is_empty() && !url.contains("&key=") && !url.contains("?key=") {
+            let separator = if url.contains('?') { '&' } else { '?' };
+            url.push_str(&format!("{separator}key={api_key}"));
+        }
+        return url;
+    }
+    let endpoint_path = if base_trimmed.ends_with("/interactions") {
+        base_trimmed.to_string()
     } else if base_trimmed.ends_with("/v1beta") || base_trimmed.ends_with("/v1") {
-        format!("{base_trimmed}/interactions?alt=sse")
+        format!("{base_trimmed}/interactions")
     } else {
-        format!("{base_trimmed}/v1beta/interactions?alt=sse")
+        format!("{base_trimmed}/v1beta/interactions")
+    };
+    let mut url = if supports_stream {
+        format!("{endpoint_path}?alt=sse")
+    } else {
+        endpoint_path
     };
 
     if !api_key.is_empty() && !url.contains("&key=") && !url.contains("?key=") {
-        url.push_str(&format!("&key={}", api_key));
+        let separator = if url.contains('?') { '&' } else { '?' };
+        url.push_str(&format!("{separator}key={api_key}"));
     }
 
     url
 }
 
-pub(super) fn build_interactions_payload(
+pub(crate) fn build_interactions_payload(
     messages: &[ChatContextMessage],
     database_path: &Path,
     request: &ResponsesApiRequest,
@@ -151,9 +167,10 @@ pub(super) fn build_interactions_payload(
         return Err(Error::from_reason("Chat message content is required"));
     }
 
+    let supports_stream = config_json_supports_stream(&api_config.config_json);
     let mut payload = json!({
         "model": clean_model,
-        "stream": true,
+        "stream": supports_stream,
         "input": input_parts,
     });
 

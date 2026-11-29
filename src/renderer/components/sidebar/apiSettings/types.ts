@@ -20,6 +20,7 @@ export type ApiConfigFormData = {
   advancedModel: string;
   basicModel: string;
   isActive: boolean;
+  supportsStream: boolean;
   supportsVision: boolean;
   visionBaseUrl: string;
   visionApiKey: string;

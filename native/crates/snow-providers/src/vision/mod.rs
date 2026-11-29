@@ -200,6 +200,10 @@ pub(crate) struct VisionApiConfig {
     /// retry_base_delay_ms / partial_retry_max_chars（retry::RetryOptions），
     /// 与主请求共用同一套重试分类与指数退避策略。
     retry_options: RetryOptions,
+    /// 流式传输开关（`snowcfg.supportsStream`，缺省为 `true`）。
+    supports_stream: bool,
+    /// 流式空闲超时 / 非流式等待超时（秒），至少 60 秒。
+    timeout_sec: u64,
 }
 
 impl VisionApiConfig {
@@ -293,6 +297,13 @@ impl VisionApiConfig {
             api_config.retry_base_delay_ms,
             api_config.partial_retry_max_chars,
         );
+        let supports_stream =
+            crate::api::config::config_json_supports_stream(&api_config.config_json);
+        let timeout_sec = crate::api::retry::resolve_request_timeout_sec(
+            api_config.stream_idle_timeout_sec,
+            supports_stream,
+        )
+        .max(VISION_STREAM_IDLE_TIMEOUT_SEC);
 
         Ok(Self {
             request_method,
@@ -308,6 +319,8 @@ impl VisionApiConfig {
             max_tokens,
             max_concurrency,
             retry_options,
+            supports_stream,
+            timeout_sec,
         })
     }
 }

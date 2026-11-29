@@ -132,6 +132,8 @@ export const useConversationSession = (ctx: ConversationContextValue) => {
             streamTokenCount: 0,
             streamElapsedMs: 0,
             streamTtftMs: 0,
+            streamIsNonStreaming: false,
+            streamLastResponseMs: 0,
             runTtftMs: 0,
             runTtftSumMs: 0,
             runRequestCount: 0,

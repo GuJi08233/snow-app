@@ -49,6 +49,7 @@ import {
 import { injectSessionIdIntoToolArgs } from "../utils/toolSessionMetadata";
 import {
   accumulateRunTokenUsage,
+  recordCompletedIterationMetrics,
   bindPersistedAssistantRecordId,
   createAwaitHookDecision,
   createStreamChunkHandler,
@@ -2216,6 +2217,7 @@ export function createWorkflowRunner(
             };
           }
 
+          recordCompletedIterationMetrics(ctx, conversationId, response);
           if (response.tokenUsage) {
             tokenCount +=
               response.tokenUsage.inputTokens +

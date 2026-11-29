@@ -245,6 +245,40 @@ pub fn import_api_configs(
     })
 }
 
+/// 从 `config_json` 提取 `snowcfg.supportsStream`（缺省为 `true`）。
+fn read_config_json_supports_stream(config_json: &str) -> bool {
+    serde_json::from_str::<Value>(config_json)
+        .ok()
+        .and_then(|parsed| parsed.get("snowcfg")?.get("supportsStream")?.as_bool())
+        .unwrap_or(true)
+}
+
+/// 当导入项顶层显式提供 `supportsStream` 时，把它同步写入 `config_json.snowcfg.supportsStream`
+///（若 `config_json` 缺失或未包含该字段），兼容手写/精简导入文档。
+fn merge_transfer_supports_stream(config_json: String, top_level: Option<bool>) -> String {
+    let Some(supports_stream) = top_level else {
+        return config_json;
+    };
+    let mut root = serde_json::from_str::<Value>(&config_json)
+        .ok()
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    if let Some(root_obj) = root.as_object_mut() {
+        let snowcfg = root_obj
+            .entry("snowcfg".to_string())
+            .or_insert_with(|| json!({}));
+        if !snowcfg.is_object() {
+            *snowcfg = json!({});
+        }
+        if let Some(snowcfg_obj) = snowcfg.as_object_mut() {
+            snowcfg_obj
+                .entry("supportsStream".to_string())
+                .or_insert_with(|| json!(supports_stream));
+        }
+    }
+    serde_json::to_string(&root).unwrap_or(config_json)
+}
+
 /// 导出文档中的单条配置：字段名与 TS `ApiConfigInput` 保持一致。
 fn config_to_document(config: &ApiConfigRecord) -> Value {
     json!({
@@ -257,6 +291,7 @@ fn config_to_document(config: &ApiConfigRecord) -> Value {
         "requestMethod": config.request_method,
         "advancedModel": config.advanced_model,
         "basicModel": config.basic_model,
+        "supportsStream": read_config_json_supports_stream(&config.config_json),
         "supportsVision": config.supports_vision,
         "visionBaseUrl": config.vision_base_url,
         "visionBaseUrlMode": config.vision_base_url_mode,
@@ -344,7 +379,10 @@ impl TransferProfile {
             partial_retry_max_chars: read_i32(object, "partialRetryMaxChars"),
             system_prompt_ids_json: read_text(object, "systemPromptIdsJson").unwrap_or_default(),
             custom_header_scheme_id: read_text(object, "customHeaderSchemeId").unwrap_or_default(),
-            config_json: read_text(object, "configJson").unwrap_or_else(|| "{}".to_string()),
+            config_json: merge_transfer_supports_stream(
+                read_text(object, "configJson").unwrap_or_else(|| "{}".to_string()),
+                object.get("supportsStream").and_then(Value::as_bool),
+            ),
             source: read_text(object, "source").unwrap_or_else(|| "manual".to_string()),
         })
     }

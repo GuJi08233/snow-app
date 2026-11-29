@@ -6,7 +6,8 @@ use napi::bindgen_prelude::*;
 use serde_json::{json, Value};
 
 use crate::api::config::{
-    effective_max_tokens, normalize_base_url, resolve_advanced_model, resolve_sdk_api_base_url,
+    config_json_supports_stream, effective_max_tokens, normalize_base_url, resolve_advanced_model,
+    resolve_sdk_api_base_url,
 };
 use crate::api::conversation::{parse_chat_message_content, ParsedChatMessageContent};
 use crate::api::responses::ResponsesApiRequest;
@@ -29,7 +30,7 @@ pub(super) fn resolve_chat_completions_endpoint(api_config: &ApiConfigRecord) ->
     }
 }
 
-pub(super) fn build_chat_completions_payload(
+pub(crate) fn build_chat_completions_payload(
     messages: &[ChatContextMessage],
     database_path: &Path,
     request: &ResponsesApiRequest,
@@ -277,14 +278,17 @@ pub(super) fn build_chat_completions_payload(
         return Err(Error::from_reason("Chat message content is required"));
     }
 
+    let supports_stream = config_json_supports_stream(&api_config.config_json);
     let mut payload = json!({
         "model": model,
         "messages": payload_messages,
-        "stream": true,
-        "stream_options": {
-            "include_usage": true,
-        },
+        "stream": supports_stream,
     });
+    if supports_stream {
+        payload["stream_options"] = json!({
+            "include_usage": true,
+        });
+    }
 
     if let Some(max_tokens) = effective_max_tokens(api_config, &model) {
         if max_tokens > 0 {

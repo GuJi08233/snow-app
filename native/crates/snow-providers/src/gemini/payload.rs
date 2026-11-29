@@ -7,8 +7,8 @@ use napi::bindgen_prelude::*;
 use serde_json::{json, Value};
 
 use crate::api::config::{
-    effective_max_tokens, normalize_base_url, resolve_advanced_model, resolve_sdk_api_base_url,
-    DEFAULT_GEMINI_BASE_URL, DEFAULT_OPENAI_BASE_URL,
+    config_json_supports_stream, effective_max_tokens, normalize_base_url, resolve_advanced_model,
+    resolve_sdk_api_base_url, DEFAULT_GEMINI_BASE_URL, DEFAULT_OPENAI_BASE_URL,
 };
 use crate::api::conversation::tool_messages::{
     extract_tool_call_entries, parse_tool_results_with_images, remove_invalid_snow_tool_calls,
@@ -43,24 +43,47 @@ pub fn resolve_gemini_endpoint(
         resolve_sdk_api_base_url(&base_url, &api_config.base_url_mode)
     };
 
+    let supports_stream = config_json_supports_stream(&api_config.config_json);
+
+    if api_config.base_url_mode == "endpoint"
+        && (resolved_base.contains(":generateContent")
+            || resolved_base.contains(":streamGenerateContent"))
+    {
+        let mut url = resolved_base;
+        if !api_key.is_empty() && !url.contains("&key=") && !url.contains("?key=") {
+            let separator = if url.contains('?') { '&' } else { '?' };
+            url.push_str(&format!("{separator}key={api_key}"));
+        }
+        return url;
+    }
+
     if antigravity_profile_metadata(&api_config.config_json).is_some() {
         let base = if resolved_base.trim().is_empty() {
             antigravity_oauth::BACKEND_BASE_URL.to_string()
         } else {
             resolved_base
         };
-        return format!("{base}/v1internal:streamGenerateContent?alt=sse");
+        return if supports_stream {
+            format!("{base}/v1internal:streamGenerateContent?alt=sse")
+        } else {
+            format!("{base}/v1internal:generateContent")
+        };
     }
 
     let clean_model = model.strip_prefix("models/").unwrap_or(model);
 
-    let mut url = format!(
-        "{}/models/{}:streamGenerateContent?alt=sse",
-        resolved_base, clean_model
-    );
+    let mut url = if supports_stream {
+        format!(
+            "{}/models/{}:streamGenerateContent?alt=sse",
+            resolved_base, clean_model
+        )
+    } else {
+        format!("{}/models/{}:generateContent", resolved_base, clean_model)
+    };
 
-    if !api_key.is_empty() {
-        url.push_str(&format!("&key={}", api_key));
+    if !api_key.is_empty() && !url.contains("&key=") && !url.contains("?key=") {
+        let separator = if url.contains('?') { '&' } else { '?' };
+        url.push_str(&format!("{separator}key={api_key}"));
     }
 
     url
@@ -343,13 +366,16 @@ pub(super) fn build_gemini_payload(
                             }
                         }
                     }
-                    if !content.is_empty() {
-                        parts.push(json!({ "text": content }));
-                    }
-                    parts.extend(replay_signed_function_call_parts(
+                    let replayed_parts = replay_signed_function_call_parts(
                         function_call_parts,
                         message.thinking_blocks_json.as_deref(),
-                    ));
+                    );
+                    if let Some(prefix) =
+                        visible_content_prefix_before_signed_parts(content, &replayed_parts)
+                    {
+                        parts.push(json!({ "text": prefix }));
+                    }
+                    parts.extend(replayed_parts);
                     contents.push(json!({
                         "role": "model",
                         "parts": parts,
@@ -364,13 +390,16 @@ pub(super) fn build_gemini_payload(
             // tool result in the following turn.
             if has_replayable_signatures {
                 let mut parts = Vec::new();
-                if !content.is_empty() {
-                    parts.push(json!({ "text": content }));
-                }
-                parts.extend(replay_signed_function_call_parts(
+                let replayed_parts = replay_signed_function_call_parts(
                     Vec::new(),
                     message.thinking_blocks_json.as_deref(),
-                ));
+                );
+                if let Some(prefix) =
+                    visible_content_prefix_before_signed_parts(content, &replayed_parts)
+                {
+                    parts.push(json!({ "text": prefix }));
+                }
+                parts.extend(replayed_parts);
                 if !parts.is_empty() {
                     contents.push(json!({
                         "role": "model",
@@ -711,4 +740,107 @@ pub fn build_gemini_google_search_enabled(config_json: &str) -> bool {
 
 pub fn should_include_gemini_google_search(config_json: &str, disable_tools: bool) -> bool {
     !disable_tools && build_gemini_google_search_enabled(config_json)
+}
+
+/// 当重放的 Gemini 签名 part 本身已包含可见正文 `text`（非 `thought`、非 `functionCall`）时，
+/// 避免把 `message.content` 再次作为独立 `{ "text": content }` part 重复拼接。
+///
+/// - 非流式 `:generateContent` 常把整段回复放进同一个带 `thoughtSignature` 的 part，
+///   此时 `signed_visible.trim() == content`，返回 `None`，仅保留原始签名 part。
+/// - 流式 `:streamGenerateContent` 常只在最后一个尾分片上附带 `thoughtSignature`，
+///   此时剥离该尾部后缀，仅补回前置未签名文本，既不丢字也不重复。
+fn visible_content_prefix_before_signed_parts<'a>(
+    content: &'a str,
+    replayed_parts: &[Value],
+) -> Option<&'a str> {
+    if content.is_empty() {
+        return None;
+    }
+
+    let mut signed_visible = String::new();
+    for part in replayed_parts {
+        if part.get("functionCall").is_some() {
+            continue;
+        }
+        if part
+            .get("thought")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        if let Some(text) = part.get("text").and_then(Value::as_str) {
+            signed_visible.push_str(text);
+        }
+    }
+
+    if signed_visible.is_empty() {
+        return Some(content);
+    }
+
+    let signed_trimmed = signed_visible.trim();
+    if signed_trimmed == content {
+        return None;
+    }
+
+    if let Some(prefix) = content.strip_suffix(signed_visible.as_str()) {
+        return (!prefix.is_empty()).then_some(prefix);
+    }
+
+    if !signed_trimmed.is_empty() {
+        if let Some(prefix) = content.strip_suffix(signed_trimmed) {
+            let trimmed_prefix = prefix.trim_end();
+            return (!trimmed_prefix.is_empty()).then_some(trimmed_prefix);
+        }
+    }
+
+    Some(content)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_streaming_signed_text_part_is_not_duplicated_on_replay() {
+        let replayed = vec![json!({
+            "text": "Full assistant reply",
+            "thoughtSignature": "sig-non-stream"
+        })];
+        assert_eq!(
+            visible_content_prefix_before_signed_parts("Full assistant reply", &replayed),
+            None
+        );
+    }
+
+    #[test]
+    fn streaming_signed_tail_chunk_keeps_unsigned_prefix_without_duplication() {
+        let replayed = vec![json!({
+            "text": " world!",
+            "thoughtSignature": "sig-tail"
+        })];
+        assert_eq!(
+            visible_content_prefix_before_signed_parts("Hello world!", &replayed),
+            Some("Hello")
+        );
+    }
+
+    #[test]
+    fn thought_only_or_function_call_signature_preserves_full_visible_content() {
+        let replayed = vec![
+            json!({
+                "text": "Internal reasoning",
+                "thought": true,
+                "thoughtSignature": "sig-thought"
+            }),
+            json!({
+                "functionCall": { "name": "read_file", "args": { "path": "a.rs" } },
+                "thoughtSignature": "sig-call"
+            }),
+        ];
+        assert_eq!(
+            visible_content_prefix_before_signed_parts("Let me read that file.", &replayed),
+            Some("Let me read that file.")
+        );
+    }
 }

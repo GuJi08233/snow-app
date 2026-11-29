@@ -84,6 +84,7 @@ import {
 import {
   accumulateConversationRunStats,
   accumulateRunTokenUsage,
+  recordCompletedIterationMetrics,
   createAwaitHookDecision,
   createIsRunCancelled,
   createStreamChunkHandler,
@@ -1347,6 +1348,9 @@ export const useAgentLoop = (params: UseAgentLoopParams) => {
           // message is now persisted via store_chat_exchange) and re-fetch.
           ctx.setConversationVersion((version) => version + 1);
 
+          if (!responseFailed && !isManualExchange) {
+            recordCompletedIterationMetrics(ctx, effectiveKey, response);
+          }
           if (response.tokenUsage && !responseFailed && !isManualExchange) {
             ctx.updateSessionField(
               effectiveKey,

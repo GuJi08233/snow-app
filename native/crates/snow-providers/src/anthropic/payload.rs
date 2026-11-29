@@ -9,8 +9,8 @@ use std::sync::OnceLock;
 use uuid::Uuid;
 
 use crate::api::config::{
-    effective_max_tokens, normalize_base_url, resolve_advanced_model, resolve_sdk_api_base_url,
-    DEFAULT_ANTHROPIC_BASE_URL, DEFAULT_OPENAI_BASE_URL,
+    config_json_supports_stream, effective_max_tokens, normalize_base_url, resolve_advanced_model,
+    resolve_sdk_api_base_url, DEFAULT_ANTHROPIC_BASE_URL, DEFAULT_OPENAI_BASE_URL,
 };
 use crate::api::conversation::parse_chat_message_content;
 use crate::api::responses::ResponsesApiRequest;
@@ -161,7 +161,7 @@ pub(super) fn resolve_anthropic_endpoint(api_config: &ApiConfigRecord) -> String
     crate::api::oauth::anthropic::resolve_messages_endpoint(&resolved_base, &api_config.api_key)
 }
 
-pub(super) fn build_anthropic_payload(
+pub(crate) fn build_anthropic_payload(
     messages: &[ChatContextMessage],
     database_path: &Path,
     request: &ResponsesApiRequest,
@@ -399,10 +399,11 @@ pub(super) fn build_anthropic_payload(
         return Err(Error::from_reason("Chat message content is required"));
     }
 
+    let supports_stream = config_json_supports_stream(&api_config.config_json);
     let mut payload = json!({
         "model": model,
         "messages": anthropic_messages,
-        "stream": true,
+        "stream": supports_stream,
     });
 
     // max_tokens 为用户可选配置：留空（None）时不传该参数，由服务端决定默认值。

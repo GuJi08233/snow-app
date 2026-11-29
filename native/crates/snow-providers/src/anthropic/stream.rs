@@ -13,7 +13,8 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::api::common::{
-    emit_stream_chunk, emit_tool_args_probe, inject_custom_headers, ThinkingStreamTracker,
+    emit_non_streaming_chunks, emit_stream_chunk, emit_tool_args_probe, inject_custom_headers,
+    ThinkingStreamTracker,
 };
 use crate::api::common::StreamSink;
 use crate::api::responses::ResponsesApiStreamChunk;
@@ -25,10 +26,10 @@ use crate::api::retry::{
 };
 use crate::api::oauth::plugin::response as plugin_response;
 use crate::api::request_proxy;
-use crate::api::sse::{read_sse_stream_until_terminal, SseStreamEnd};
+use crate::api::sse::{read_non_streaming_body, read_sse_stream_until_terminal, SseStreamEnd};
 use crate::storage::services::chat_conversations::ChatTokenUsage;
 
-pub(super) struct AnthropicStreamResult {
+pub(crate) struct AnthropicStreamResult {
     pub id: String,
     pub content: String,
     pub thinking: String,
@@ -41,6 +42,7 @@ pub(super) struct AnthropicStreamResult {
     pub status: String,
     pub interruption_reason: Option<StreamInterruptionReason>,
     pub recovery_outcome: Option<StreamRecoveryOutcome>,
+    pub failure: Option<crate::api::failure::ProviderFailure>,
     pub token_usage: ChatTokenUsage,
     pub tool_calls_json: String,
     pub tool_parse_errors: Vec<String>,
@@ -66,6 +68,7 @@ struct AnthropicAttemptState {
     stream_finished: bool,
     interruption_reason: Option<StreamInterruptionReason>,
     recovery_outcome: Option<StreamRecoveryOutcome>,
+    failure: Option<crate::api::failure::ProviderFailure>,
 }
 
 impl Default for AnthropicAttemptState {
@@ -84,6 +87,7 @@ impl Default for AnthropicAttemptState {
             stream_finished: false,
             interruption_reason: None,
             recovery_outcome: None,
+            failure: None,
         }
     }
 }
@@ -108,6 +112,36 @@ impl AnthropicAttemptState {
             &mut tool_args_delta,
             &mut self.tool_parse_errors,
             &mut self.stream_finished,
+            &mut self.failure,
+        );
+
+        (
+            self.content_chunks[content_start_index..].join(""),
+            self.thinking_chunks[thinking_start_index..].join(""),
+            tool_args_delta,
+        )
+    }
+
+    fn process_non_streaming_body(&mut self, body: &str) -> (String, String, String) {
+        let content_start_index = self.content_chunks.len();
+        let thinking_start_index = self.thinking_chunks.len();
+        let mut tool_args_delta = String::new();
+
+        super::event::process_anthropic_non_streaming_body(
+            body,
+            &mut self.content_chunks,
+            &mut self.thinking_chunks,
+            &mut self.content_blocks,
+            &mut self.block_positions_by_index,
+            &mut self.tool_input_json_by_index,
+            &mut self.response_id,
+            &mut self.response_model,
+            &mut self.response_status,
+            &mut self.token_usage,
+            &mut tool_args_delta,
+            &mut self.tool_parse_errors,
+            &mut self.stream_finished,
+            &mut self.failure,
         );
 
         (
@@ -161,7 +195,7 @@ impl AnthropicAttemptState {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn collect_anthropic_stream(
+pub(crate) async fn collect_anthropic_stream(
     client: &reqwest::Client,
     database_path: PathBuf,
     endpoint: &str,
@@ -177,6 +211,10 @@ pub(super) async fn collect_anthropic_stream(
 ) -> Result<AnthropicStreamResult> {
     let payload = request_proxy::transform_request("anthropic", payload).await;
     tool_guard.validate(&payload)?;
+    let is_streaming = payload
+        .get("stream")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
     let mut attempt: u32 = 0;
     let mut stream_token_count: usize = 0;
     let mut thinking_tracker = ThinkingStreamTracker::default();
@@ -240,6 +278,7 @@ pub(super) async fn collect_anthropic_stream(
                     status: String::from("cancelled"),
                     interruption_reason: None,
                     recovery_outcome: None,
+                    failure: None,
                     token_usage: ChatTokenUsage::default(),
                     tool_calls_json: "[]".to_string(),
                     tool_parse_errors: Vec::new(),
@@ -276,6 +315,7 @@ pub(super) async fn collect_anthropic_stream(
                         status: String::from("cancelled"),
                         interruption_reason: None,
                         recovery_outcome: None,
+                        failure: None,
                         token_usage: ChatTokenUsage::default(),
                         tool_calls_json: "[]".to_string(),
                         tool_parse_errors: Vec::new(),
@@ -413,39 +453,73 @@ pub(super) async fn collect_anthropic_stream(
             plugin_response::wrap_stream("anthropic", upstream, cancel_token.clone());
         let mut byte_buffer = Vec::new();
 
-        let stream_end = read_sse_stream_until_terminal(
-            &mut stream,
-            &mut byte_buffer,
-            cancel_token,
-            timeouts.first_byte(),
-            timeouts.idle(),
-            |event_block| {
-                let (content_delta, thinking_delta, tool_args_delta) =
-                    attempt_state.process_event_block(event_block);
-                if ttft_ms == 0 {
-                    ttft_ms = stream_start.elapsed().as_millis() as i64;
-                }
-                emit_stream_chunk(
-                    on_chunk,
-                    content_delta,
-                    thinking_delta,
-                    &mut stream_token_count,
-                    &mut thinking_tracker,
-                    stream_start.elapsed().as_millis() as i64,
-                    ttft_ms,
-                );
-                emit_tool_args_probe(
-                    on_chunk,
-                    &mut stream_token_count,
-                    &thinking_tracker,
-                    &tool_args_delta,
-                    stream_start.elapsed().as_millis() as i64,
-                    ttft_ms,
-                );
-                attempt_state.stream_finished
-            },
-        )
-        .await;
+        let stream_end = if is_streaming {
+            read_sse_stream_until_terminal(
+                &mut stream,
+                &mut byte_buffer,
+                cancel_token,
+                timeouts.first_byte(),
+                timeouts.idle(),
+                |event_block| {
+                    let (content_delta, thinking_delta, tool_args_delta) =
+                        attempt_state.process_event_block(event_block);
+                    if ttft_ms == 0 {
+                        ttft_ms = stream_start.elapsed().as_millis() as i64;
+                    }
+                    emit_stream_chunk(
+                        on_chunk,
+                        content_delta,
+                        thinking_delta,
+                        &mut stream_token_count,
+                        &mut thinking_tracker,
+                        stream_start.elapsed().as_millis() as i64,
+                        ttft_ms,
+                    );
+                    emit_tool_args_probe(
+                        on_chunk,
+                        &mut stream_token_count,
+                        &thinking_tracker,
+                        &tool_args_delta,
+                        stream_start.elapsed().as_millis() as i64,
+                        ttft_ms,
+                    );
+                    attempt_state.stream_finished
+                },
+            )
+            .await
+        } else {
+            read_non_streaming_body(
+                &mut stream,
+                cancel_token,
+                timeouts.first_byte(),
+                timeouts.idle(),
+                |body| {
+                    let (content_delta, thinking_delta, tool_args_delta) =
+                        attempt_state.process_non_streaming_body(body);
+                    // 非流式无首字延迟概念：避免把整次生成耗时混入 TTFT 统计（总耗时通过 elapsed_ms / total_duration_ms 传递）。
+                    let elapsed_ms = stream_start.elapsed().as_millis() as i64;
+                    emit_non_streaming_chunks(
+                        on_chunk,
+                        content_delta,
+                        thinking_delta,
+                        &mut stream_token_count,
+                        &mut thinking_tracker,
+                        elapsed_ms,
+                        0,
+                    );
+                    emit_tool_args_probe(
+                        on_chunk,
+                        &mut stream_token_count,
+                        &thinking_tracker,
+                        &tool_args_delta,
+                        elapsed_ms,
+                        0,
+                    );
+                    attempt_state.stream_finished
+                },
+            )
+            .await
+        };
 
         if matches!(&stream_end, SseStreamEnd::Cancelled) {
             attempt_state.response_status = String::from("cancelled");
@@ -455,6 +529,12 @@ pub(super) async fn collect_anthropic_stream(
         // terminal becoming observable at the reader boundary.
         if attempt_state.response_status == "cancelled" || cancel_token.is_cancelled() {
             attempt_state.mark_cancelled();
+            break 'attempt_loop;
+        }
+
+        if attempt_state.response_status == "failed" {
+            // A provider error event is terminal and must not trigger empty-response retries.
+            attempt_state.clear_tool_state();
             break 'attempt_loop;
         }
 
@@ -608,6 +688,7 @@ pub(super) async fn collect_anthropic_stream(
         status: attempt_state.response_status,
         interruption_reason: attempt_state.interruption_reason,
         recovery_outcome: attempt_state.recovery_outcome,
+        failure: attempt_state.failure,
         token_usage: attempt_state.token_usage,
         tool_calls_json,
         tool_parse_errors: attempt_state.tool_parse_errors,

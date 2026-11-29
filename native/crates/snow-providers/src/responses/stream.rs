@@ -15,7 +15,9 @@ use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
 use crate::api::common::StreamSink;
-use crate::api::common::{emit_stream_chunk, emit_tool_args_probe, ThinkingStreamTracker};
+use crate::api::common::{
+    emit_non_streaming_chunks, emit_stream_chunk, emit_tool_args_probe, ThinkingStreamTracker,
+};
 use crate::api::responses::ResponsesApiStreamChunk;
 use crate::api::retry::{
     attempt_has_payload, decide_stream_recovery, log_retry_attempt, retry_backoff_ms, send_failure_cause, should_retry,
@@ -26,12 +28,12 @@ use crate::api::retry::{
 };
 use crate::api::oauth::plugin::response as plugin_response;
 use crate::api::request_proxy;
-use crate::api::sse::{read_sse_stream_until_terminal, SseStreamEnd};
+use crate::api::sse::{read_non_streaming_body, read_sse_stream_until_terminal, SseStreamEnd};
 use crate::storage::services::chat_conversations::ChatTokenUsage;
 
 use super::event::{
     collect_reasoning_items, collect_tool_calls, extract_output_text, extract_response_thinking,
-    process_responses_sse_event_block,
+    process_responses_non_streaming_body, process_responses_sse_event_block,
 };
 
 /// 上游以 `response.failed` 收尾但未给出任何可读原因时的兜底标记，
@@ -39,7 +41,7 @@ use super::event::{
 pub(super) const RESPONSES_FAILED_NO_REASON: &str =
     "Responses stream failed without a readable error payload";
 
-pub(super) struct StreamingResponseResult {
+pub(crate) struct StreamingResponseResult {
     pub id: String,
     pub content: String,
     pub thinking: String,
@@ -156,6 +158,29 @@ impl ResponsesAttemptState {
         let mut tool_args_delta_out = String::new();
         let (content_delta, thinking_delta) = process_responses_sse_event_block(
             event_block,
+            &mut self.content_chunks,
+            &mut self.thinking_chunks,
+            &mut self.tool_calls,
+            &mut self.reasoning_items,
+            &mut self.streaming_tool_items,
+            &mut tool_args_delta_out,
+            &mut self.response_id,
+            &mut self.response_model,
+            &mut self.response_status,
+            &mut self.token_usage,
+            &mut self.completed_response,
+            &mut self.stream_completed_normally,
+            &mut self.reasoning_stream_mode,
+            &mut self.failure_reason,
+            &mut self.replay_unsafe,
+        );
+        (content_delta, thinking_delta, tool_args_delta_out)
+    }
+
+    pub(super) fn process_non_streaming_body(&mut self, body: &str) -> (String, String, String) {
+        let mut tool_args_delta_out = String::new();
+        let (content_delta, thinking_delta) = process_responses_non_streaming_body(
+            body,
             &mut self.content_chunks,
             &mut self.thinking_chunks,
             &mut self.tool_calls,
@@ -486,7 +511,7 @@ pub(super) fn finalize_attempt_result(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn collect_streaming_response(
+pub(crate) async fn collect_streaming_response(
     client: &reqwest::Client,
     database_path: PathBuf,
     endpoint: &str,
@@ -501,6 +526,10 @@ pub(super) async fn collect_streaming_response(
 ) -> Result<StreamingResponseResult> {
     let payload = request_proxy::transform_request("responses", payload).await;
     tool_guard.validate(&payload)?;
+    let is_streaming = payload
+        .get("stream")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
     let mut attempt: u32 = 0;
     let mut stream_token_count: usize = 0;
     let mut thinking_tracker = ThinkingStreamTracker::default();
@@ -718,39 +747,73 @@ pub(super) async fn collect_streaming_response(
         let mut stream =
             plugin_response::wrap_stream("responses", upstream, cancel_token.clone());
 
-        let stream_end = read_sse_stream_until_terminal(
-            &mut stream,
-            &mut byte_buffer,
-            cancel_token,
-            timeouts.first_byte(),
-            timeouts.idle(),
-            |event_block| {
-                let (content_delta, thinking_delta, tool_args_delta) =
-                    attempt_state.process_event_block(event_block);
-                if ttft_ms == 0 {
-                    ttft_ms = stream_start.elapsed().as_millis() as i64;
-                }
-                emit_stream_chunk(
-                    on_chunk,
-                    content_delta,
-                    thinking_delta,
-                    &mut stream_token_count,
-                    &mut thinking_tracker,
-                    stream_start.elapsed().as_millis() as i64,
-                    ttft_ms,
-                );
-                emit_tool_args_probe(
-                    on_chunk,
-                    &mut stream_token_count,
-                    &thinking_tracker,
-                    &tool_args_delta,
-                    stream_start.elapsed().as_millis() as i64,
-                    ttft_ms,
-                );
-                attempt_state.stream_completed_normally
-            },
-        )
-        .await;
+        let stream_end = if is_streaming {
+            read_sse_stream_until_terminal(
+                &mut stream,
+                &mut byte_buffer,
+                cancel_token,
+                timeouts.first_byte(),
+                timeouts.idle(),
+                |event_block| {
+                    let (content_delta, thinking_delta, tool_args_delta) =
+                        attempt_state.process_event_block(event_block);
+                    if ttft_ms == 0 {
+                        ttft_ms = stream_start.elapsed().as_millis() as i64;
+                    }
+                    emit_stream_chunk(
+                        on_chunk,
+                        content_delta,
+                        thinking_delta,
+                        &mut stream_token_count,
+                        &mut thinking_tracker,
+                        stream_start.elapsed().as_millis() as i64,
+                        ttft_ms,
+                    );
+                    emit_tool_args_probe(
+                        on_chunk,
+                        &mut stream_token_count,
+                        &thinking_tracker,
+                        &tool_args_delta,
+                        stream_start.elapsed().as_millis() as i64,
+                        ttft_ms,
+                    );
+                    attempt_state.stream_completed_normally
+                },
+            )
+            .await
+        } else {
+            read_non_streaming_body(
+                &mut stream,
+                cancel_token,
+                timeouts.first_byte(),
+                timeouts.idle(),
+                |body| {
+                    let (content_delta, thinking_delta, tool_args_delta) =
+                        attempt_state.process_non_streaming_body(body);
+                    // 非流式无首字延迟概念：避免把整次生成耗时混入 TTFT 统计（总耗时通过 elapsed_ms / total_duration_ms 传递）。
+                    let elapsed_ms = stream_start.elapsed().as_millis() as i64;
+                    emit_non_streaming_chunks(
+                        on_chunk,
+                        content_delta,
+                        thinking_delta,
+                        &mut stream_token_count,
+                        &mut thinking_tracker,
+                        elapsed_ms,
+                        0,
+                    );
+                    emit_tool_args_probe(
+                        on_chunk,
+                        &mut stream_token_count,
+                        &thinking_tracker,
+                        &tool_args_delta,
+                        elapsed_ms,
+                        0,
+                    );
+                    attempt_state.stream_completed_normally
+                },
+            )
+            .await
+        };
 
         if let SseStreamEnd::Cancelled = &stream_end {
             attempt_state.response_status = String::from("cancelled");

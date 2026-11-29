@@ -122,7 +122,7 @@ async fn describe_image_via_chat(
             ],
         }],
         "max_tokens": vision_config.max_tokens,
-        "stream": true,
+        "stream": vision_config.supports_stream,
     });
     // 系统提示词与主流程一致：每条各自成为一条 system 消息，置于最前
     if let Some(messages) = payload["messages"].as_array_mut() {
@@ -142,7 +142,10 @@ async fn describe_image_via_chat(
         headers,
         &mut payload,
         "chat",
+        vision_config.supports_stream,
+        vision_config.timeout_sec,
         parse_chat_stream_event,
+        parse_chat_non_streaming_response,
         cancel_token,
         &vision_config.retry_options,
         |payload| {
@@ -172,7 +175,7 @@ async fn describe_image_via_responses(
             ],
         }],
         "max_output_tokens": vision_config.max_tokens,
-        "stream": true,
+        "stream": vision_config.supports_stream,
         "store": false,
     });
     // 系统提示词与主流程一致：多条以 "\n\n" 拼接进 instructions
@@ -191,7 +194,10 @@ async fn describe_image_via_responses(
         headers,
         &mut payload,
         "responses",
+        vision_config.supports_stream,
+        vision_config.timeout_sec,
         parse_responses_stream_event,
+        parse_responses_non_streaming_response,
         cancel_token,
         &vision_config.retry_options,
         |payload| {
@@ -213,7 +219,7 @@ async fn describe_image_via_anthropic(
     let mut payload = json!({
         "model": vision_config.model,
         "max_tokens": vision_config.max_tokens,
-        "stream": true,
+        "stream": vision_config.supports_stream,
         "messages": [{
             "role": "user",
             "content": [
@@ -245,7 +251,10 @@ async fn describe_image_via_anthropic(
         headers,
         &mut payload,
         "anthropic",
+        vision_config.supports_stream,
+        vision_config.timeout_sec,
         parse_anthropic_stream_event,
+        parse_anthropic_non_streaming_response,
         cancel_token,
         &vision_config.retry_options,
         |payload| {
@@ -303,13 +312,26 @@ async fn describe_image_via_gemini(
     }
 
     let headers = build_gemini_headers(&vision_config.custom_headers)?;
+    // 与主流程（api/gemini/stream.rs）保持一致：endpoint 模式显式指定了
+    // `:streamGenerateContent` / `alt=sse` / `:generateContent` 时以实际端点为准。
+    let is_streaming =
+        if endpoint.contains(":streamGenerateContent") || endpoint.contains("alt=sse") {
+            true
+        } else if endpoint.contains(":generateContent") {
+            false
+        } else {
+            vision_config.supports_stream
+        };
     vision_request_with_retry(
         client,
         &endpoint,
         headers,
         &mut payload,
         "gemini",
+        is_streaming,
+        vision_config.timeout_sec,
         parse_gemini_stream_event,
+        parse_gemini_non_streaming_response,
         cancel_token,
         &vision_config.retry_options,
         |payload| {
@@ -360,19 +382,35 @@ fn resolve_gemini_endpoint(vision_config: &VisionApiConfig, api_key: &str) -> St
         resolve_sdk_api_base_url(&normalized, &vision_config.base_url_mode)
     };
 
+    if vision_config.base_url_mode == "endpoint"
+        && (resolved_base.contains(":generateContent")
+            || resolved_base.contains(":streamGenerateContent"))
+    {
+        let mut url = resolved_base;
+        if !api_key.is_empty() && !url.contains("&key=") && !url.contains("?key=") {
+            let separator = if url.contains('?') { '&' } else { '?' };
+            url.push_str(&format!("{separator}key={api_key}"));
+        }
+        return url;
+    }
+
     let clean_model = vision_config
         .model
         .strip_prefix("models/")
         .unwrap_or(&vision_config.model);
 
-    // 流式生成：streamGenerateContent + alt=sse（SSE 事件流，与主模型一致）
-    let mut url = format!(
-        "{}/models/{}:streamGenerateContent?alt=sse",
-        resolved_base, clean_model
-    );
+    let mut url = if vision_config.supports_stream {
+        format!(
+            "{}/models/{}:streamGenerateContent?alt=sse",
+            resolved_base, clean_model
+        )
+    } else {
+        format!("{}/models/{}:generateContent", resolved_base, clean_model)
+    };
 
-    if !api_key.is_empty() {
-        url.push_str(&format!("&key={}", api_key));
+    if !api_key.is_empty() && !url.contains("&key=") && !url.contains("?key=") {
+        let separator = if url.contains('?') { '&' } else { '?' };
+        url.push_str(&format!("{separator}key={api_key}"));
     }
     url
 }
@@ -474,12 +512,12 @@ fn merge_custom_headers(
     }
 }
 
-/// 发送一次流式视觉请求并收集结果（单次尝试，不含重试）。
+/// 发送一次视觉请求并收集结果（单次尝试，不含重试），支持流式与非流式两种模式。
 ///
-/// 请求体必须已带 `stream: true`（gemini 用 `streamGenerateContent?alt=sse`
-/// 端点）。按 SSE 分隔符切块，逐 `data:` 行交给 `parse` 处理：
-/// - `Delta` → 累积文本增量；
-/// - `End { truncated }` → 记录截断标记并结束流。
+/// - `supports_stream == true`：按 SSE 分隔符切块，逐 `data:` 行交给 `parse` 处理
+///   （`Delta` 累积文本增量，`End { truncated }` 记录截断标记并结束流）；
+/// - `supports_stream == false`：读取完整 JSON 响应交给 `parse_non_stream` 处理，
+///   若上游忽略 `stream: false` 仍返回 SSE 帧则自动回退到 SSE 分块解析。
 ///
 /// `cancel_token` 为 `Some` 时，请求发送与响应流读取都通过
 /// `tokio::select!`（biased，取消优先）与取消令牌竞争；用户中断后立即
@@ -490,13 +528,19 @@ async fn send_vision_stream(
     headers: HeaderMap,
     payload: &Value,
     protocol: &str,
+    supports_stream: bool,
+    timeout_sec: u64,
     parse: &impl Fn(&Value) -> VisionStreamEvent,
+    parse_non_stream: &impl Fn(&Value) -> VisionStreamOutcome,
     cancel_token: Option<&CancellationToken>,
 ) -> Result<VisionStreamOutcome> {
     use futures::StreamExt;
 
     let response = {
-        let send_future = client.post(endpoint).headers(headers).json(payload).send();
+        let send_future = tokio::time::timeout(
+            std::time::Duration::from_secs(timeout_sec),
+            client.post(endpoint).headers(headers).json(payload).send(),
+        );
         match cancel_token {
             Some(token) => tokio::select! {
                 biased;
@@ -508,6 +552,11 @@ async fn send_vision_stream(
             None => send_future.await,
         }
     }
+    .map_err(|_| {
+        Error::from_reason(format!(
+            "Vision {protocol} stream idle timeout (no response within {timeout_sec}s)"
+        ))
+    })?
     .map_err(|error| Error::from_reason(format!("Failed to call vision API: {error}")))?;
 
     let status = response.status();
@@ -524,6 +573,108 @@ async fn send_vision_stream(
         )));
     }
 
+    if !supports_stream {
+        let body_bytes = {
+            let read_future = tokio::time::timeout(
+                std::time::Duration::from_secs(timeout_sec),
+                response.bytes(),
+            );
+            match cancel_token {
+                Some(token) => tokio::select! {
+                    biased;
+                    _ = token.cancelled() => {
+                        return Err(Error::from_reason("Vision textify aborted"));
+                    }
+                    result = read_future => result,
+                },
+                None => read_future.await,
+            }
+        }
+        .map_err(|_| {
+            Error::from_reason(format!(
+                "Vision {protocol} stream idle timeout (no data for {timeout_sec}s)"
+            ))
+        })?
+        .map_err(|error| Error::from_reason(format!("Failed to read vision API response: {error}")))?;
+
+        let body = String::from_utf8_lossy(&body_bytes);
+        let trimmed = body.trim();
+        if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+            let error_obj = parsed
+                .get("error")
+                .filter(|v| !v.is_null())
+                .or_else(|| {
+                    parsed
+                        .get("response")
+                        .and_then(|r| r.get("error"))
+                        .filter(|v| !v.is_null())
+                })
+                .or_else(|| {
+                    parsed
+                        .as_array()
+                        .and_then(|items| {
+                            items.iter().find_map(|item| {
+                                item.get("error").filter(|v| !v.is_null()).or_else(|| {
+                                    item.get("response")
+                                        .and_then(|r| r.get("error"))
+                                        .filter(|v| !v.is_null())
+                                })
+                            })
+                        })
+                });
+            if let Some(error) = error_obj {
+                let message = error
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .or_else(|| error.as_str())
+                    .unwrap_or("Vision API returned an error");
+                return Err(Error::from_reason(format!(
+                    "Vision {protocol} API error: {message}"
+                )));
+            }
+            return Ok(parse_non_stream(&parsed));
+        }
+
+        // Fallback: gateway ignored `stream: false` and returned SSE framing.
+        let mut text = String::new();
+        let mut truncated = false;
+        let mut finished = false;
+        crate::api::sse::split_sse_blocks(&body, |block| {
+            for line in block.lines() {
+                let trimmed = line.trim_start();
+                let Some(data) = trimmed.strip_prefix("data:") else {
+                    continue;
+                };
+                let data = data.trim_start();
+                if data.is_empty() {
+                    continue;
+                }
+                if data == "[DONE]" {
+                    finished = true;
+                    continue;
+                }
+                if let Ok(event) = serde_json::from_str::<Value>(data) {
+                    match parse(&event) {
+                        VisionStreamEvent::Delta(delta) => text.push_str(&delta),
+                        VisionStreamEvent::End {
+                            truncated: is_truncated,
+                        } => {
+                            truncated = is_truncated;
+                            finished = true;
+                        }
+                        VisionStreamEvent::Ignore => {}
+                    }
+                }
+            }
+            finished
+        });
+        return Ok(VisionStreamOutcome {
+            text,
+            truncated,
+            interrupted: !finished,
+        });
+    }
+
     let mut byte_buffer: Vec<u8> = Vec::new();
     let mut text = String::new();
     let mut truncated = false;
@@ -531,11 +682,11 @@ async fn send_vision_stream(
 
     let mut stream = response.bytes_stream();
     loop {
-        // Idle timeout：超过 VISION_STREAM_IDLE_TIMEOUT_SEC 未收到任何数据即视为
+        // Idle timeout：超过 timeout_sec 未收到任何数据即视为
         // 上游挂起，中止流并报错——否则 textify 会无限阻塞整个主对话请求。
         // 取消令牌通过 biased select! 优先响应，保证中断时快速返回。
         let next_chunk = match tokio::time::timeout(
-            std::time::Duration::from_secs(VISION_STREAM_IDLE_TIMEOUT_SEC),
+            std::time::Duration::from_secs(timeout_sec),
             async {
                 match cancel_token {
                     Some(token) => {
@@ -571,7 +722,7 @@ async fn send_vision_stream(
             Ok(Err(error)) => return Err(error),
             Err(_) => {
                 return Err(Error::from_reason(format!(
-                    "Vision {protocol} stream idle timeout (no data for {VISION_STREAM_IDLE_TIMEOUT_SEC}s)"
+                    "Vision {protocol} stream idle timeout (no data for {timeout_sec}s)"
                 )));
             }
         };
@@ -752,13 +903,17 @@ fn summarize_vision_payload(payload: &Value) -> String {
 /// （`send_vision_stream` 内的 `tokio::select!`），用户中断后立即返回取消
 /// 错误，不再发起重试。`None`（如 `describe_image_file` 工具入口）不参与
 /// 取消，退避等待用本地永不取消的令牌适配。
+#[allow(clippy::too_many_arguments)]
 async fn vision_request_with_retry(
     client: &reqwest::Client,
     endpoint: &str,
     headers: HeaderMap,
     payload: &mut Value,
     protocol: &str,
+    supports_stream: bool,
+    timeout_sec: u64,
     parse: impl Fn(&Value) -> VisionStreamEvent,
+    parse_non_stream: impl Fn(&Value) -> VisionStreamOutcome,
     cancel_token: Option<&CancellationToken>,
     retry_options: &RetryOptions,
     bump_max_tokens: impl Fn(&mut Value),
@@ -776,7 +931,10 @@ async fn vision_request_with_retry(
             headers.clone(),
             payload,
             protocol,
+            supports_stream,
+            timeout_sec,
             &parse,
+            &parse_non_stream,
             cancel_token,
         )
         .await
@@ -1011,5 +1169,193 @@ fn parse_gemini_stream_event(event: &Value) -> VisionStreamEvent {
         VisionStreamEvent::Ignore
     } else {
         VisionStreamEvent::Delta(text)
+    }
+}
+
+fn parse_chat_non_streaming_response(body: &Value) -> VisionStreamOutcome {
+    let Some(choice) = body
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|choices| choices.first())
+    else {
+        return VisionStreamOutcome {
+            text: String::new(),
+            truncated: false,
+            interrupted: false,
+        };
+    };
+    let truncated = choice
+        .get("finish_reason")
+        .and_then(Value::as_str)
+        .is_some_and(|reason| reason == "length");
+    let text = match choice.get("message").and_then(|msg| msg.get("content")) {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|part| part.get("text").and_then(Value::as_str))
+            .collect::<String>(),
+        _ => String::new(),
+    };
+    VisionStreamOutcome {
+        text,
+        truncated,
+        interrupted: false,
+    }
+}
+
+fn parse_responses_non_streaming_response(body: &Value) -> VisionStreamOutcome {
+    let response = body.get("response").filter(|v| v.is_object()).unwrap_or(body);
+    let truncated = response
+        .get("status")
+        .and_then(Value::as_str)
+        .is_some_and(|status| status == "incomplete");
+    let mut text = String::new();
+    if let Some(output) = response.get("output").and_then(Value::as_array) {
+        for item in output {
+            if item.get("type").and_then(Value::as_str) != Some("message") {
+                continue;
+            }
+            if let Some(content) = item.get("content").and_then(Value::as_array) {
+                for part in content {
+                    let part_type = part.get("type").and_then(Value::as_str).unwrap_or_default();
+                    if matches!(part_type, "output_text" | "text") {
+                        if let Some(t) = part.get("text").and_then(Value::as_str) {
+                            text.push_str(t);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if text.is_empty() {
+        if let Some(output_text) = response.get("output_text").and_then(Value::as_str) {
+            text.push_str(output_text);
+        }
+    }
+    VisionStreamOutcome {
+        text,
+        truncated,
+        interrupted: false,
+    }
+}
+
+fn parse_anthropic_non_streaming_response(body: &Value) -> VisionStreamOutcome {
+    let truncated = body
+        .get("stop_reason")
+        .and_then(Value::as_str)
+        .is_some_and(|reason| reason == "max_tokens");
+    let mut text = String::new();
+    if let Some(blocks) = body.get("content").and_then(Value::as_array) {
+        for block in blocks {
+            if block.get("type").and_then(Value::as_str) == Some("text") {
+                if let Some(t) = block.get("text").and_then(Value::as_str) {
+                    text.push_str(t);
+                }
+            }
+        }
+    }
+    VisionStreamOutcome {
+        text,
+        truncated,
+        interrupted: false,
+    }
+}
+
+fn parse_gemini_non_streaming_response(body: &Value) -> VisionStreamOutcome {
+    let mut text = String::new();
+    let mut truncated = false;
+
+    let mut collect_one = |raw: &Value| {
+        let item = raw.get("response").filter(|v| v.is_object()).unwrap_or(raw);
+        let Some(candidate) = item
+            .get("candidates")
+            .and_then(Value::as_array)
+            .and_then(|candidates| candidates.first())
+        else {
+            return;
+        };
+        if candidate
+            .get("finishReason")
+            .and_then(Value::as_str)
+            .is_some_and(|reason| reason == "MAX_TOKENS")
+        {
+            truncated = true;
+        }
+        if let Some(parts) = candidate
+            .get("content")
+            .and_then(|content| content.get("parts"))
+            .and_then(Value::as_array)
+        {
+            for part in parts {
+                if part
+                    .get("thought")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                if let Some(t) = part.get("text").and_then(Value::as_str) {
+                    text.push_str(t);
+                }
+            }
+        }
+    };
+
+    if let Some(items) = body.as_array() {
+        for item in items {
+            collect_one(item);
+        }
+    } else {
+        collect_one(body);
+    }
+
+    VisionStreamOutcome {
+        text,
+        truncated,
+        interrupted: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vision_non_streaming_parsers_handle_all_four_protocols() {
+        let chat = parse_chat_non_streaming_response(&json!({
+            "choices": [{"message": {"content": "A cat"}, "finish_reason": "stop"}]
+        }));
+        assert_eq!(chat.text, "A cat");
+        assert!(!chat.truncated);
+
+        let responses = parse_responses_non_streaming_response(&json!({
+            "status": "incomplete",
+            "output": [{"type": "message", "content": [{"type": "output_text", "text": "Partial"}]}]
+        }));
+        assert_eq!(responses.text, "Partial");
+        assert!(responses.truncated);
+
+        let anthropic = parse_anthropic_non_streaming_response(&json!({
+            "stop_reason": "end_turn",
+            "content": [{"type": "thinking", "thinking": "hmm"}, {"type": "text", "text": "Diagram"}]
+        }));
+        assert_eq!(anthropic.text, "Diagram");
+        assert!(!anthropic.truncated);
+
+        let gemini = parse_gemini_non_streaming_response(&json!({
+            "candidates": [{
+                "finishReason": "MAX_TOKENS",
+                "content": {"parts": [{"text": "skip", "thought": true}, {"text": "Chart"}]}
+            }]
+        }));
+        assert_eq!(gemini.text, "Chart");
+        assert!(gemini.truncated);
+
+        let gemini_array = parse_gemini_non_streaming_response(&json!([
+            {"candidates": [{"content": {"parts": [{"text": "Part 1 "}]}}]},
+            {"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "Part 2"}]}}]}
+        ]));
+        assert_eq!(gemini_array.text, "Part 1 Part 2");
+        assert!(!gemini_array.truncated);
     }
 }

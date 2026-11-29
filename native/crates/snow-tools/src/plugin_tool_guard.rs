@@ -26,6 +26,17 @@ pub struct PluginToolGuard {
 }
 
 impl PluginToolGuard {
+    /// Creates an empty guard with no protected plugin servers (useful in
+    /// isolated protocol tests that do not initialize app storage).
+    #[doc(hidden)]
+    pub fn empty(protocol: Protocol) -> Self {
+        Self {
+            protocol,
+            servers: HashSet::new(),
+            declarations: HashMap::new(),
+        }
+    }
+
     pub async fn configuration(project_id: Option<&str>) -> Result<PluginToolConfiguration> {
         let generation = crate::tool_search_port::generation();
         // Include every effective plugin server, not only those authorized for

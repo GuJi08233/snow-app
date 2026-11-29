@@ -11,7 +11,7 @@ export const toApiConfigInput = (profile: SnowCliProfile): ApiConfigInput => {
   const autoCompressThreshold = resolveAutoCompressThreshold(
     snowcfg.autoCompressThreshold,
     snowcfg.autoCompressThresholdPercent,
-    maxContextTokens
+    maxContextTokens,
   );
 
   return {
@@ -38,7 +38,8 @@ export const toApiConfigInput = (profile: SnowCliProfile): ApiConfigInput => {
     autoCompressThreshold: autoCompressThreshold ?? undefined,
     maxRetries: toIntegerOrNull(snowcfg.maxRetries) ?? undefined,
     retryBaseDelayMs: toIntegerOrNull(snowcfg.retryDelayMs) ?? undefined,
-    partialRetryMaxChars: toIntegerOrNull(snowcfg.partialRetryMaxChars) ?? undefined,
+    partialRetryMaxChars:
+      toIntegerOrNull(snowcfg.partialRetryMaxChars) ?? undefined,
     systemPromptIdsJson: toText(snowcfg.systemPromptIdsJson),
     customHeaderSchemeId: toText(snowcfg.customHeaderSchemeId),
     configJson: JSON.stringify(profile.config),
@@ -74,6 +75,12 @@ export const normalizeApiConfigInput = (value: unknown): ApiConfigInput => {
     throw new Error("Basic model is required for an active API profile");
   }
 
+  // 仅当调用方显式传入布尔值时写入 supportsStream；未传时留 undefined 避免
+  // JSON.stringify 生成 `true`，在后端 merge_json_values 时把既有 `false` 覆盖掉。
+  const supportsStream =
+    typeof value.supportsStream === "boolean"
+      ? value.supportsStream
+      : undefined;
   const supportsVision = toBoolean(value.supportsVision, true);
   const visionBaseUrl = toText(value.visionBaseUrl).trim();
   const visionModel = toText(value.visionModel).trim();
@@ -87,6 +94,7 @@ export const normalizeApiConfigInput = (value: unknown): ApiConfigInput => {
       requestMethod,
       advancedModel,
       basicModel,
+      supportsStream,
       supportsVision,
       visionBaseUrl,
       visionBaseUrlMode: toText(value.visionBaseUrlMode, "auto"),
@@ -129,7 +137,8 @@ export const normalizeApiConfigInput = (value: unknown): ApiConfigInput => {
       toIntegerOrNull(value.autoCompressThreshold) ?? undefined,
     maxRetries: toIntegerOrNull(value.maxRetries) ?? undefined,
     retryBaseDelayMs: toIntegerOrNull(value.retryBaseDelayMs) ?? undefined,
-    partialRetryMaxChars: toIntegerOrNull(value.partialRetryMaxChars) ?? undefined,
+    partialRetryMaxChars:
+      toIntegerOrNull(value.partialRetryMaxChars) ?? undefined,
     systemPromptIdsJson: toText(value.systemPromptIdsJson),
     customHeaderSchemeId: toText(value.customHeaderSchemeId),
     configJson: toText(value.configJson, JSON.stringify(manualConfig)),

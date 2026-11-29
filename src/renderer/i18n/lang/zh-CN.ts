@@ -2678,6 +2678,9 @@ export const zhCN = {
   "settings.apiToolResultTokenLimitHint":
     "限制每个文本工具结果最多占模型上下文的此百分比。图片返回和图片读取不受限制。",
   "settings.apiSetActive": "启用配置",
+  "settings.apiSupportsStream": "支持流式",
+  "settings.apiSupportsStreamHint":
+    "开启后 LLM 请求使用流式传输（SSE / WebSocket）实时输出；关闭后改为非流式单次 JSON 请求返回完整结果。",
   "settings.apiSupportsVision": "支持视觉",
   "settings.apiVisionBaseUrl": "视觉 Base URL",
   "settings.apiVisionApiKey": "视觉 API Key",
@@ -2694,11 +2697,16 @@ export const zhCN = {
   "settings.apiVisionMaxConcurrencyHint":
     "描述附件图片时最多并行分析的图片数，留空默认 8（1-8）。",
   "settings.apiStreamIdleTimeout": "流式空闲超时（秒）",
+  "settings.apiRequestTimeout": "请求超时（秒）",
+  "settings.apiRequestTimeoutHint":
+    "非流式单次响应的最大等待时长，留空默认 300 秒。",
   "settings.apiMaxRetries": "最大重试次数",
   "settings.apiRetryBaseDelayMs": "重试延迟（毫秒）",
   "settings.apiRetryBaseDelayMsHint":
     "留 0 使用指数退避（基数 3s，逐次翻倍，上限 30s）；填写大于 0 的数值则每次重试固定等待该时长。",
   "settings.apiPartialRetryMaxChars": "中断时保留部分输出的阈值（字符）",
+  "settings.apiPartialRetryNonStreamHint":
+    "仅在流式传输中途断连时生效；关闭流式后不参与判定。",
   "settings.apiEnableAutoCompress": "启用自动压缩",
   "settings.apiAutoCompressThreshold": "自动压缩阈值",
   "settings.apiAutoCompressThresholdNeedMaxContext":
@@ -5306,8 +5314,13 @@ export const zhCN = {
   "chat.streamMetrics.resume": "继续",
   "chat.streamMetrics.elapsedTitle": "运行时长",
   "chat.streamMetrics.ttftTitle": "TTFT（首 Token 延迟）",
+  "chat.streamMetrics.responseTimeTitle": "上次响应耗时（非流式）",
   "chat.streamMetrics.tokensTitle": "累计输出 Token 数",
+  "chat.streamMetrics.nonStreamTokensTitle":
+    "累计输出 Token 数（非流式，每轮响应完成后更新）",
   "chat.streamMetrics.tpsTitle": "输出速度（每秒 Token 数）",
+  "chat.streamMetrics.nonStreamTpsTitle":
+    "平均输出速度（非流式，按模型响应耗时计算）",
   "chat.retrying": "重试中",
   "chat.retryWaiting": "等待重试",
   "chat.retryAwaitingResponse": "等待响应",

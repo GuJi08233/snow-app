@@ -8,7 +8,7 @@
 
 mod event;
 pub mod payload;
-mod stream;
+pub(crate) mod stream;
 mod ws;
 
 pub use event::extract_token_usage as extract_responses_token_usage;
@@ -26,7 +26,7 @@ use crate::api::config::resolve_advanced_model;
 use crate::api::conversation::ConversationContextRequest;
 use crate::api::retry::{
     classify_final_stream_warning, resolve_empty_response_terminal,
-    resolve_stream_idle_timeout_sec, FinalStreamWarningDisposition, RetryOptions,
+    resolve_request_timeout_sec, FinalStreamWarningDisposition, RetryOptions,
 };
 use crate::storage::services::app_logs::{
     log_api_warning, maybe_log_api_request_for_conversation,
@@ -240,6 +240,13 @@ pub struct ResponsesApiResult {
     pub persisted_user_message_ids: Vec<String>,
     /// 本次落库的助手消息 id（未落库为空），渲染层据此作为消息窗口的分页游标。
     pub persisted_assistant_message_id: String,
+    /// 本次模型请求的端到端耗时（毫秒），供前端非流式速度/响应耗时统计使用。
+    pub total_duration_ms: Option<i64>,
+    /// 本次请求是否以流式传输执行；`Some(false)` 表示非流式请求。
+    pub is_streaming: Option<bool>,
+    /// 本次响应的输出 token 估算值（优先使用 `token_usage.output_tokens`，缺失时按文本估算），
+    /// 避免非流式下异步 `on_chunk` 与 invoke 返回竞态导致前端指标归零。
+    pub stream_token_count: Option<i64>,
 }
 
 #[napi(object)]
@@ -469,8 +476,10 @@ async fn create_response_async(
         api_config.retry_base_delay_ms,
         api_config.partial_retry_max_chars,
     );
+    let supports_stream =
+        crate::api::config::config_json_supports_stream(&api_config.config_json);
     let stream_idle_timeout_sec =
-        resolve_stream_idle_timeout_sec(api_config.stream_idle_timeout_sec);
+        resolve_request_timeout_sec(api_config.stream_idle_timeout_sec, supports_stream);
     let request_payload_json = serde_json::to_string(&payload).unwrap_or_default();
     maybe_log_api_request_for_conversation(
         database_path.clone(),
@@ -488,7 +497,10 @@ async fn create_response_async(
     // 接管连接；逐事件钩子在两条传输上都生效。
     let force_http_transport = crate::api::oauth::plugin::response::requires_http_transport();
     let streamed_response = async {
-        if responses_web_socket_enabled(&api_config.config_json) && !force_http_transport {
+        if supports_stream
+            && responses_web_socket_enabled(&api_config.config_json)
+            && !force_http_transport
+        {
             ws::collect_streaming_response_ws(
                 database_path.clone(),
                 &endpoint,
@@ -707,6 +719,15 @@ async fn create_response_async(
         .await;
     }
 
+    let stream_token_count = if streamed_response.token_usage.output_tokens > 0 {
+        streamed_response.token_usage.output_tokens
+    } else {
+        crate::api::common::estimate_response_output_tokens(
+            &streamed_response.content,
+            &streamed_response.thinking,
+            &streamed_response.tool_calls_json,
+        )
+    };
     Ok(ResponsesApiResult {
         id: streamed_response.id,
         conversation_id: prepared_request.conversation_id,
@@ -730,6 +751,9 @@ async fn create_response_async(
         },
         persisted_user_message_ids: persisted_exchange.user_message_ids,
         persisted_assistant_message_id: persisted_exchange.assistant_message_id,
+        total_duration_ms: Some(streamed_response.total_duration_ms),
+        is_streaming: Some(supports_stream),
+        stream_token_count: Some(stream_token_count),
     })
 }
 

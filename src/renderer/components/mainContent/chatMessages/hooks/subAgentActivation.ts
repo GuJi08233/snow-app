@@ -128,6 +128,7 @@ import type { SubAgentRunPersistence } from "./subAgentRunRegistry";
 import {
   accumulateConversationRunStats,
   accumulateRunTokenUsage,
+  recordCompletedIterationMetrics,
   bindPersistedAssistantRecordId,
   createStreamChunkHandler,
   createStreamIdHandler,
@@ -654,6 +655,9 @@ const createSubAgentRunLoop = (deps: SubAgentRunLoopDeps): SubAgentRunLoop => {
         )
       )
         return "";
+      if (!subResponseFailed) {
+        recordCompletedIterationMetrics(ctx, subConvId, subResponse);
+      }
       if (subResponse.tokenUsage && !subResponseFailed) {
         ctx.updateSessionField(subConvId, "tokenUsage", subResponse.tokenUsage);
         accumulateRunTokenUsage(ctx, subConvId, subResponse.tokenUsage);

@@ -16,7 +16,8 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::api::common::{
-    emit_stream_chunk, emit_tool_args_probe, inject_custom_headers, ThinkingStreamTracker,
+    emit_non_streaming_chunks, emit_stream_chunk, emit_tool_args_probe, inject_custom_headers,
+    ThinkingStreamTracker,
 };
 use crate::api::common::StreamSink;
 use crate::api::responses::ResponsesApiStreamChunk;
@@ -28,10 +29,10 @@ use crate::api::retry::{
 };
 use crate::api::oauth::plugin::response as plugin_response;
 use crate::api::request_proxy;
-use crate::api::sse::{read_sse_stream_until_terminal, SseStreamEnd};
+use crate::api::sse::{read_non_streaming_body, read_sse_stream_until_terminal, SseStreamEnd};
 use crate::storage::services::chat_conversations::ChatTokenUsage;
 
-pub(super) struct GeminiStreamResult {
+pub(crate) struct GeminiStreamResult {
     pub id: String,
     pub content: String,
     pub thinking: String,
@@ -40,6 +41,7 @@ pub(super) struct GeminiStreamResult {
     pub status: String,
     pub interruption_reason: Option<StreamInterruptionReason>,
     pub recovery_outcome: Option<StreamRecoveryOutcome>,
+    pub failure: Option<crate::api::failure::ProviderFailure>,
     pub token_usage: ChatTokenUsage,
     pub tool_calls_json: String,
     /// Thinking-only token count accumulated during this stream.
@@ -50,7 +52,7 @@ pub(super) struct GeminiStreamResult {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn collect_gemini_stream(
+pub(crate) async fn collect_gemini_stream(
     client: &reqwest::Client,
     database_path: PathBuf,
     endpoint: &str,
@@ -61,9 +63,18 @@ pub(super) async fn collect_gemini_stream(
     cancel_token: &CancellationToken,
     retry_options: &RetryOptions,
     stream_idle_timeout_sec: u64,
+    supports_stream: bool,
 ) -> Result<GeminiStreamResult> {
     let payload = request_proxy::transform_request("gemini", payload).await;
     tool_guard.validate(&payload)?;
+    let is_streaming = if endpoint.contains(":streamGenerateContent") || endpoint.contains("alt=sse")
+    {
+        true
+    } else if endpoint.contains(":generateContent") {
+        false
+    } else {
+        supports_stream
+    };
     let mut attempt: u32 = 0;
     let mut stream_token_count: usize = 0;
     let mut thinking_tracker = ThinkingStreamTracker::default();
@@ -123,6 +134,7 @@ pub(super) async fn collect_gemini_stream(
                 status: String::from("cancelled"),
                 interruption_reason: None,
                 recovery_outcome: None,
+                failure: None,
                 token_usage: ChatTokenUsage::default(),
                 tool_calls_json: "[]".to_string(),
                 thinking_token_count: thinking_tracker.token_count as i64,
@@ -142,6 +154,7 @@ pub(super) async fn collect_gemini_stream(
                     status: String::from("cancelled"),
                     interruption_reason: None,
                     recovery_outcome: None,
+                    failure: None,
                     token_usage: ChatTokenUsage::default(),
                     tool_calls_json: "[]".to_string(),
                     thinking_token_count: thinking_tracker.token_count as i64,
@@ -173,6 +186,7 @@ pub(super) async fn collect_gemini_stream(
                         status: String::from("cancelled"),
                         interruption_reason: None,
                         recovery_outcome: None,
+                        failure: None,
                         token_usage: ChatTokenUsage::default(),
                         tool_calls_json: "[]".to_string(),
                         thinking_token_count: thinking_tracker.token_count as i64,
@@ -195,8 +209,13 @@ pub(super) async fn collect_gemini_stream(
                     let status = response.status();
                     if !status.is_success() {
                         let error_body = response.text().await.unwrap_or_default();
+                        let api_action = if is_streaming {
+                            "streamGenerateContent"
+                        } else {
+                            "generateContent"
+                        };
                         let error = Error::from_reason(format!(
-                            "Gemini streamGenerateContent request failed: {} {}",
+                            "Gemini {api_action} request failed: {} {}",
                             status, error_body
                         ));
 
@@ -316,6 +335,7 @@ pub(super) async fn collect_gemini_stream(
         let mut stream_finished = false;
         let mut interruption_reason = None;
         let mut recovery_outcome = None;
+        let mut failure = None;
         let mut stream = plugin_response::wrap_stream("gemini", upstream, cancel_token.clone());
         let mut end_cause: Option<(StreamEndCause, String)> = None;
 
@@ -336,6 +356,7 @@ pub(super) async fn collect_gemini_stream(
                     &mut token_usage,
                     &mut tool_args_delta,
                     &mut stream_finished,
+                    &mut failure,
                 );
                 let content_delta = content_chunks[content_start_index..].join("");
                 let thinking_delta = thinking_chunks[thinking_start_index..].join("");
@@ -362,18 +383,69 @@ pub(super) async fn collect_gemini_stream(
             }};
         }
 
-        let stream_end = read_sse_stream_until_terminal(
-            &mut stream,
-            &mut byte_buffer,
-            cancel_token,
-            timeouts.first_byte(),
-            timeouts.idle(),
-            |event_block| {
-                process_event_block!(event_block);
-                stream_finished
-            },
-        )
-        .await;
+        let stream_end = if is_streaming {
+            read_sse_stream_until_terminal(
+                &mut stream,
+                &mut byte_buffer,
+                cancel_token,
+                timeouts.first_byte(),
+                timeouts.idle(),
+                |event_block| {
+                    process_event_block!(event_block);
+                    stream_finished
+                },
+            )
+            .await
+        } else {
+            read_non_streaming_body(
+                &mut stream,
+                cancel_token,
+                timeouts.first_byte(),
+                timeouts.idle(),
+                |body| {
+                    let content_start_index = content_chunks.len();
+                    let thinking_start_index = thinking_chunks.len();
+                    let mut tool_args_delta = String::new();
+                    super::event::process_gemini_non_streaming_body(
+                        body,
+                        &mut content_chunks,
+                        &mut thinking_chunks,
+                        &mut tool_calls,
+                        &mut signature_parts,
+                        &mut response_id,
+                        &mut response_model,
+                        &mut response_status,
+                        &mut token_usage,
+                        &mut tool_args_delta,
+                        &mut stream_finished,
+                        &mut failure,
+                    );
+                    let content_delta = content_chunks[content_start_index..].join("");
+                    let thinking_delta = thinking_chunks[thinking_start_index..].join("");
+                    // 非流式无首字延迟概念：避免把整次生成耗时混入 TTFT 统计（总耗时通过 elapsed_ms / total_duration_ms 传递）。
+                    let elapsed_ms = stream_start.elapsed().as_millis() as i64;
+                    emit_non_streaming_chunks(
+                        on_chunk,
+                        content_delta,
+                        thinking_delta,
+                        &mut stream_token_count,
+                        &mut thinking_tracker,
+                        elapsed_ms,
+                        0,
+                    );
+                    emit_tool_args_probe(
+                        on_chunk,
+                        &mut stream_token_count,
+                        &thinking_tracker,
+                        &tool_args_delta,
+                        elapsed_ms,
+                        0,
+                    );
+                    stream_finished
+                },
+            )
+            .await
+        };
 
         match stream_end {
             SseStreamEnd::ProviderTerminal => {}
@@ -400,17 +472,24 @@ pub(super) async fn collect_gemini_stream(
             signature_parts.clear();
             interruption_reason = None;
             recovery_outcome = None;
+        } else if response_status == "failed" {
+            // A provider error event is terminal and must not trigger empty-response retries.
+            tool_calls.clear();
+            signature_parts.clear();
+            interruption_reason = None;
+            recovery_outcome = None;
         } else if stream_finished {
-            // finishReason is an authoritative Provider terminal. In
-            // particular, MAX_TOKENS is output-limit metadata, not a transport
-            // retry trigger.
-            if response_status != "max_tokens"
-                && should_retry_empty_response(
-                    attempt,
-                    retry_options,
-                    attempt_has_payload(&content_chunks, &thinking_chunks, !tool_calls.is_empty()),
-                )
-            {
+            // finishReason / blockReason is an authoritative Provider terminal.
+            // MAX_TOKENS, SAFETY, RECITATION, PROHIBITED_CONTENT, etc. are not
+            // empty-response retry triggers.
+            if matches!(
+                response_status.as_str(),
+                "completed" | "other" | "malformed_function_call"
+            ) && should_retry_empty_response(
+                attempt,
+                retry_options,
+                attempt_has_payload(&content_chunks, &thinking_chunks, !tool_calls.is_empty()),
+            ) {
                 retry_empty_attempt!();
                 continue 'attempt_loop;
             }
@@ -521,6 +600,7 @@ pub(super) async fn collect_gemini_stream(
             status: response_status,
             interruption_reason,
             recovery_outcome,
+            failure,
             token_usage,
             tool_calls_json,
             thinking_token_count: thinking_tracker.token_count as i64,

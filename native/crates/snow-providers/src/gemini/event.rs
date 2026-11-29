@@ -5,6 +5,7 @@ use crate::diagnostic as eprintln;
 use serde_json::Value;
 
 use crate::api::common::{read_first_i64, read_string};
+use crate::api::failure::ProviderFailure;
 use crate::storage::services::chat_conversations::ChatTokenUsage;
 
 fn unwrap_response_envelope(event: &Value) -> &Value {
@@ -12,6 +13,15 @@ fn unwrap_response_envelope(event: &Value) -> &Value {
         .get("response")
         .filter(|value| value.is_object())
         .unwrap_or(event)
+}
+
+fn extract_gemini_error(raw_event: &Value, unwrapped_event: &Value) -> Option<ProviderFailure> {
+    if raw_event.get("error").is_some_and(|e| !e.is_null())
+        || unwrapped_event.get("error").is_some_and(|e| !e.is_null())
+    {
+        return Some(ProviderFailure::from_event(raw_event));
+    }
+    None
 }
 
 /// 解析 usageMetadata（兼容 CLIProxyAPI 等别名字段）。
@@ -25,6 +35,7 @@ fn apply_usage_metadata(usage: &Value, token_usage: &mut ChatTokenUsage) {
             &["total_input_tokens"],
         ],
     );
+    let has_native_candidates = usage.get("candidatesTokenCount").is_some();
     let has_cpa_output = usage.get("total_output_tokens").is_some();
     let mut output_tokens = read_first_i64(
         usage,
@@ -33,13 +44,16 @@ fn apply_usage_metadata(usage: &Value, token_usage: &mut ChatTokenUsage) {
             &["completion_tokens"],
             &["output_tokens"],
             &["total_output_tokens"],
+            &["thoughtsTokenCount"],
             &["totalTokenCount"],
         ],
     );
-    // CLIProxyAPI reports thinking/tool-use tokens separately. Include
-    // them in Snow's output total when the CPA total is present, matching
-    // the Interactions usage mapping and preventing under-counted runs.
-    if has_cpa_output {
+    // Native Gemini reports `thoughtsTokenCount` separately from
+    // `candidatesTokenCount`; CLIProxyAPI reports `total_thought_tokens` /
+    // `total_tool_use_tokens` separately from `total_output_tokens`.
+    if has_native_candidates {
+        output_tokens += read_first_i64(usage, &[&["thoughtsTokenCount"]]);
+    } else if has_cpa_output {
         output_tokens += read_first_i64(usage, &[&["total_thought_tokens"]]);
         output_tokens += read_first_i64(usage, &[&["total_tool_use_tokens"]]);
     }
@@ -82,6 +96,7 @@ pub(super) fn process_gemini_sse_event_block(
     token_usage: &mut ChatTokenUsage,
     tool_args_delta: &mut String,
     stream_finished: &mut bool,
+    failure: &mut Option<ProviderFailure>,
 ) {
     // Process each `data:` line independently as a separate SSE event.
     // This matches the TypeScript reference implementation where each line
@@ -101,15 +116,29 @@ pub(super) fn process_gemini_sse_event_block(
         if data.is_empty() {
             continue;
         }
+        if data == "[DONE]" {
+            *stream_finished = true;
+            return;
+        }
 
-        let event = match serde_json::from_str::<Value>(data) {
+        let raw_event = match serde_json::from_str::<Value>(data) {
             Ok(event) => event,
             Err(error) => {
                 eprintln!("Gemini stream event parse error (skipping line): {}", error);
                 continue;
             }
         };
-        let event = unwrap_response_envelope(&event);
+        let event = unwrap_response_envelope(&raw_event);
+        if let Some(provider_failure) = extract_gemini_error(&raw_event, event) {
+            eprintln!(
+                "Gemini stream event processing error (terminal provider error): {}",
+                provider_failure.reason().unwrap_or_default()
+            );
+            *failure = Some(provider_failure);
+            *response_status = String::from("failed");
+            *stream_finished = true;
+            return;
+        }
 
         if let Err(process_error) = process_gemini_event(
             event,
@@ -122,11 +151,13 @@ pub(super) fn process_gemini_sse_event_block(
             response_status,
             token_usage,
             tool_args_delta,
+            true,
         ) {
             eprintln!(
                 "Gemini stream event processing error (terminal provider error): {}",
                 process_error.reason
             );
+            *failure = Some(ProviderFailure::from_message(&process_error.reason));
             *response_status = String::from("failed");
             *stream_finished = true;
             return;
@@ -158,8 +189,22 @@ pub(super) fn process_gemini_sse_event_block(
         if trimmed_block.is_empty() || trimmed_block.starts_with(':') {
             return;
         }
-        if let Ok(event) = serde_json::from_str::<Value>(trimmed_block) {
-            let event = unwrap_response_envelope(&event);
+        if trimmed_block == "[DONE]" {
+            *stream_finished = true;
+            return;
+        }
+        if let Ok(raw_event) = serde_json::from_str::<Value>(trimmed_block) {
+            let event = unwrap_response_envelope(&raw_event);
+            if let Some(provider_failure) = extract_gemini_error(&raw_event, event) {
+                eprintln!(
+                    "Gemini stream event processing error (terminal provider error): {}",
+                    provider_failure.reason().unwrap_or_default()
+                );
+                *failure = Some(provider_failure);
+                *response_status = String::from("failed");
+                *stream_finished = true;
+                return;
+            }
             if let Err(process_error) = process_gemini_event(
                 event,
                 content_chunks,
@@ -171,11 +216,13 @@ pub(super) fn process_gemini_sse_event_block(
                 response_status,
                 token_usage,
                 tool_args_delta,
+                false,
             ) {
                 eprintln!(
                     "Gemini stream event processing error (terminal provider error): {}",
                     process_error.reason
                 );
+                *failure = Some(ProviderFailure::from_message(&process_error.reason));
                 *response_status = String::from("failed");
                 *stream_finished = true;
                 return;
@@ -196,6 +243,109 @@ pub(super) fn process_gemini_sse_event_block(
     }
 }
 
+/// Process a complete non-streaming Gemini JSON body (object or array of chunks).
+/// Falls back to SSE block splitting if a gateway ignored non-streaming mode.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn process_gemini_non_streaming_body(
+    body: &str,
+    content_chunks: &mut Vec<String>,
+    thinking_chunks: &mut Vec<String>,
+    tool_calls: &mut Vec<Value>,
+    signature_parts: &mut Vec<Value>,
+    response_id: &mut String,
+    response_model: &mut String,
+    response_status: &mut String,
+    token_usage: &mut ChatTokenUsage,
+    tool_args_delta: &mut String,
+    stream_finished: &mut bool,
+    failure: &mut Option<ProviderFailure>,
+) {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+
+    let mut apply_one = |raw_event: &Value, is_streaming_chunk: bool| -> bool {
+        let event = unwrap_response_envelope(raw_event);
+        if let Some(provider_failure) = extract_gemini_error(raw_event, event) {
+            eprintln!(
+                "Gemini non-streaming response processing error: {}",
+                provider_failure.reason().unwrap_or_default()
+            );
+            *failure = Some(provider_failure);
+            *response_status = String::from("failed");
+            *stream_finished = true;
+            return true;
+        }
+        if let Err(process_error) = process_gemini_event(
+            event,
+            content_chunks,
+            thinking_chunks,
+            tool_calls,
+            signature_parts,
+            response_id,
+            response_model,
+            response_status,
+            token_usage,
+            tool_args_delta,
+            is_streaming_chunk,
+        ) {
+            eprintln!(
+                "Gemini non-streaming response processing error: {}",
+                process_error.reason
+            );
+            *failure = Some(ProviderFailure::from_message(&process_error.reason));
+            *response_status = String::from("failed");
+            *stream_finished = true;
+            return true;
+        }
+        if event.get("candidates").is_some() || event.get("promptFeedback").is_some() {
+            *stream_finished = true;
+        }
+        false
+    };
+
+    if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+        match &parsed {
+            Value::Object(_) => {
+                // Single non-streaming GenerateContentResponse: every functionCall
+                // part is complete and independent (must not merge parallel same-name calls).
+                apply_one(&parsed, false);
+                return;
+            }
+            Value::Array(items) => {
+                // Multi-chunk JSON array (e.g. relays returning stream chunks without alt=sse).
+                let is_chunked = items.len() > 1;
+                for item in items {
+                    if apply_one(item, is_chunked) {
+                        break;
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
+    }
+
+    crate::api::sse::split_sse_blocks(body, |block| {
+        process_gemini_sse_event_block(
+            block,
+            content_chunks,
+            thinking_chunks,
+            tool_calls,
+            signature_parts,
+            response_id,
+            response_model,
+            response_status,
+            token_usage,
+            tool_args_delta,
+            stream_finished,
+            failure,
+        );
+        *stream_finished
+    });
+}
+
 /// Process a single parsed Gemini SSE event.
 #[allow(clippy::too_many_arguments)]
 fn process_gemini_event(
@@ -209,6 +359,7 @@ fn process_gemini_event(
     response_status: &mut String,
     token_usage: &mut ChatTokenUsage,
     tool_args_delta: &mut String,
+    is_streaming: bool,
 ) -> Result<()> {
     if let Some(error) = event.get("error") {
         let message = error
@@ -289,10 +440,14 @@ fn process_gemini_event(
                             // 流式 relay（如 Antigravity）可能把单个
                             // functionCall 拆成多个 SSE chunk：先返回带
                             // name 的空 args 调用，再返回无 name 的 args
-                            // 增量。若每个 chunk 独立入库，工具执行会拿到
-                            // 空参数（"Received keys: []"）。原生 Gemini
-                            // 一次返回完整对象，合并逻辑无副作用。
-                            merge_function_call(tool_calls, function_call);
+                            // 增量。非流式 `:generateContent` 单次返回完整
+                            // parts，同名并行调用（原生无 id）必须逐条保留，
+                            // 绝不能按 name 覆盖合并。
+                            if is_streaming {
+                                merge_function_call(tool_calls, function_call);
+                            } else {
+                                tool_calls.push(function_call.clone());
+                            }
                         }
                     }
                 }
@@ -392,5 +547,192 @@ fn merge_function_call_args(target: &mut Value, incoming: &Value) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::gemini::payload::resolve_gemini_endpoint;
+    use crate::storage::ApiConfigRecord;
+
+    fn test_api_config(config_json: &str) -> ApiConfigRecord {
+        ApiConfigRecord {
+            id: "1".into(),
+            profile_name: "p".into(),
+            display_name: "p".into(),
+            is_active: true,
+            base_url: "https://generativelanguage.googleapis.com/v1beta".into(),
+            base_url_mode: "auto".into(),
+            api_key: "secret".into(),
+            request_method: "gemini".into(),
+            advanced_model: "gemini-2.5-pro".into(),
+            basic_model: "gemini-2.5-flash".into(),
+            supports_vision: true,
+            vision_base_url: String::new(),
+            vision_base_url_mode: "auto".into(),
+            vision_api_key: String::new(),
+            vision_request_method: "gemini".into(),
+            vision_model: String::new(),
+            max_context_tokens: None,
+            max_tokens: None,
+            stream_idle_timeout_sec: None,
+            enable_auto_compress: true,
+            auto_compress_threshold: None,
+            max_retries: None,
+            retry_base_delay_ms: None,
+            partial_retry_max_chars: None,
+            system_prompt_ids_json: String::new(),
+            custom_header_scheme_id: String::new(),
+            config_json: config_json.into(),
+            source: "manual".into(),
+            updated_at: String::new(),
+            sort_order: 0,
+        }
+    }
+
+    #[test]
+    fn gemini_endpoint_switches_between_stream_and_non_stream() {
+        let stream_cfg = test_api_config(r#"{"snowcfg":{"supportsStream":true}}"#);
+        let non_stream_cfg = test_api_config(r#"{"snowcfg":{"supportsStream":false}}"#);
+        assert_eq!(
+            resolve_gemini_endpoint(&stream_cfg, "gemini-2.5-pro", "key123"),
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse&key=key123"
+        );
+        assert_eq!(
+            resolve_gemini_endpoint(&non_stream_cfg, "gemini-2.5-pro", "key123"),
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent?key=key123"
+        );
+    }
+
+    #[test]
+    fn gemini_non_streaming_parses_candidates_thought_tools_and_usage() {
+        let body = r#"{
+            "responseId": "g_1",
+            "modelVersion": "gemini-2.5-pro",
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        {"text": "Internal thought", "thought": true, "thoughtSignature": "sig1"},
+                        {"text": "Visible answer"},
+                        {"functionCall": {"name": "search", "args": {"q": "rust"}}}
+                    ]
+                },
+                "finishReason": "STOP"
+            }],
+            "usageMetadata": {"promptTokenCount": 20, "candidatesTokenCount": 15}
+        }"#;
+
+        let mut content = Vec::new();
+        let mut thinking = Vec::new();
+        let mut tool_calls = Vec::new();
+        let mut sigs = Vec::new();
+        let mut id = String::new();
+        let mut model = String::new();
+        let mut status = String::from("completed");
+        let mut usage = ChatTokenUsage::default();
+        let mut tool_args = String::new();
+        let mut finished = false;
+        let mut failure = None;
+
+        process_gemini_non_streaming_body(
+            body,
+            &mut content,
+            &mut thinking,
+            &mut tool_calls,
+            &mut sigs,
+            &mut id,
+            &mut model,
+            &mut status,
+            &mut usage,
+            &mut tool_args,
+            &mut finished,
+            &mut failure,
+        );
+
+        assert!(finished);
+        assert!(failure.is_none());
+        assert_eq!(id, "g_1");
+        assert_eq!(status, "completed");
+        assert_eq!(thinking.join(""), "Internal thought");
+        assert_eq!(content.join(""), "Visible answer");
+        assert_eq!(sigs.len(), 1);
+        assert_eq!(tool_calls.len(), 1);
+        assert_eq!(usage.input_tokens, 20);
+        assert_eq!(usage.output_tokens, 15);
+    }
+
+    #[test]
+    fn gemini_non_streaming_preserves_parallel_same_name_function_calls_without_id() {
+        let body = r#"{
+            "responseId": "g_parallel",
+            "modelVersion": "gemini-2.5-pro",
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        {"functionCall": {"name": "read_file", "args": {"path": "a.rs"}}, "thoughtSignature": "sig-first"},
+                        {"functionCall": {"name": "read_file", "args": {"path": "b.rs"}}}
+                    ]
+                },
+                "finishReason": "STOP"
+            }],
+            "usageMetadata": {
+                "promptTokenCount": 100,
+                "candidatesTokenCount": 30,
+                "thoughtsTokenCount": 70,
+                "cachedContentTokenCount": 60,
+                "totalTokenCount": 200
+            }
+        }"#;
+
+        let mut content = Vec::new();
+        let mut thinking = Vec::new();
+        let mut tool_calls = Vec::new();
+        let mut sigs = Vec::new();
+        let mut id = String::new();
+        let mut model = String::new();
+        let mut status = String::from("completed");
+        let mut usage = ChatTokenUsage::default();
+        let mut tool_args = String::new();
+        let mut finished = false;
+        let mut failure = None;
+
+        process_gemini_non_streaming_body(
+            body,
+            &mut content,
+            &mut thinking,
+            &mut tool_calls,
+            &mut sigs,
+            &mut id,
+            &mut model,
+            &mut status,
+            &mut usage,
+            &mut tool_args,
+            &mut finished,
+            &mut failure,
+        );
+
+        assert!(finished);
+        assert!(failure.is_none());
+        assert_eq!(tool_calls.len(), 2);
+        assert_eq!(tool_calls[0]["args"]["path"], "a.rs");
+        assert_eq!(tool_calls[1]["args"]["path"], "b.rs");
+        assert_eq!(sigs.len(), 1);
+        assert_eq!(usage.input_tokens, 100);
+        assert_eq!(usage.output_tokens, 100);
+        assert_eq!(usage.cache_read_input_tokens, 60);
+    }
+
+    #[test]
+    fn gemini_endpoint_respects_verbatim_endpoint_mode() {
+        let mut cfg = test_api_config(r#"{"snowcfg":{"supportsStream":false}}"#);
+        cfg.base_url_mode = "endpoint".into();
+        cfg.base_url = "https://proxy.example.com/v1beta/models/gemini-2.5-pro:generateContent".into();
+        assert_eq!(
+            resolve_gemini_endpoint(&cfg, "gemini-2.5-pro", "key123"),
+            "https://proxy.example.com/v1beta/models/gemini-2.5-pro:generateContent?key=key123"
+        );
     }
 }

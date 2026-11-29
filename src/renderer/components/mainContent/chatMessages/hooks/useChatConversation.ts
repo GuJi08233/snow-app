@@ -1639,6 +1639,8 @@ export const useChatConversation = (
       streamTokenCount: activeSession?.streamTokenCount ?? 0,
       streamElapsedMs: activeSession?.streamElapsedMs ?? 0,
       streamTtftMs: activeSession?.streamTtftMs ?? 0,
+      streamIsNonStreaming: activeSession?.streamIsNonStreaming ?? false,
+      streamLastResponseMs: activeSession?.streamLastResponseMs ?? 0,
       runTtftMs: activeSession?.runTtftMs ?? 0,
       baselineCheckpointId: activeSession?.baselineCheckpointId,
       checkpointIds: checkpointIdsForActive,

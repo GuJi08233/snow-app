@@ -2679,6 +2679,9 @@ export const zhTW = {
   "settings.apiToolResultTokenLimitHint":
     "限制每個文字工具結果最多佔模型上下文的此百分比。圖片回傳和圖片讀取不受限制。",
   "settings.apiSetActive": "啟用配置",
+  "settings.apiSupportsStream": "支援串流",
+  "settings.apiSupportsStreamHint":
+    "開啟後 LLM 請求使用串流傳輸（SSE / WebSocket）即時輸出；關閉後改為非串流單次 JSON 請求回傳完整結果。",
   "settings.apiSupportsVision": "支援視覺",
   "settings.apiVisionBaseUrl": "視覺 Base URL",
   "settings.apiVisionApiKey": "視覺 API Key",
@@ -2695,11 +2698,16 @@ export const zhTW = {
   "settings.apiVisionMaxConcurrencyHint":
     "描述附件圖片時最多並行分析的圖片數，留空預設 8（1-8）。",
   "settings.apiStreamIdleTimeout": "串流閒置逾時（秒）",
+  "settings.apiRequestTimeout": "請求逾時（秒）",
+  "settings.apiRequestTimeoutHint":
+    "非串流單次回應的最大等待時長，留空預設 300 秒。",
   "settings.apiMaxRetries": "最大重試次數",
   "settings.apiRetryBaseDelayMs": "重試延遲（毫秒）",
   "settings.apiRetryBaseDelayMsHint":
     "留 0 使用指數退避（基數 3s，逐次翻倍，上限 30s）；填寫大於 0 的數值則每次重試固定等待該時長。",
   "settings.apiPartialRetryMaxChars": "中斷時保留部分輸出的閾值（字元）",
+  "settings.apiPartialRetryNonStreamHint":
+    "僅在串流傳輸中途斷線時生效；關閉串流後不參與判定。",
   "settings.apiEnableAutoCompress": "啟用自動壓縮",
   "settings.apiAutoCompressThreshold": "自動壓縮閾值",
   "settings.apiAutoCompressThresholdNeedMaxContext":
@@ -5248,8 +5256,13 @@ export const zhTW = {
   "chat.streamMetrics.resume": "繼續",
   "chat.streamMetrics.elapsedTitle": "運行時長",
   "chat.streamMetrics.ttftTitle": "TTFT（首 Token 延遲）",
+  "chat.streamMetrics.responseTimeTitle": "上次回應耗時（非串流）",
   "chat.streamMetrics.tokensTitle": "累計輸出 Token 數",
+  "chat.streamMetrics.nonStreamTokensTitle":
+    "累計輸出 Token 數（非串流，每輪回應完成後更新）",
   "chat.streamMetrics.tpsTitle": "輸出速度（每秒 Token 數）",
+  "chat.streamMetrics.nonStreamTpsTitle":
+    "平均輸出速度（非串流，依模型回應耗時計算）",
   "chat.retrying": "重試中",
   "chat.retryWaiting": "等待重試",
   "chat.retryAwaitingResponse": "等待回應",

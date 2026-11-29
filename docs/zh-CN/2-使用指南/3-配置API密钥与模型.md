@@ -58,6 +58,7 @@ Snow App 通过 **API 档案（Profile）** 管理模型服务商的接入信息
 
 ### 可选配置
 
+- **支持流式（`supportsStream`）**：默认开启，使用 SSE / WebSocket 流式返回；关闭后该档案的对话与辅助 LLM 请求均切换为非流式单次 JSON 请求（此时 Responses WebSocket 模式不生效）；
 - **系统提示词**：从已保存的系统提示词中选择，也可继承全局档案设置；
 - **自定义请求头方案**：选择 `custom-headers.json` 中定义的 scheme，
   可选"继承全局"或"不使用"；

@@ -382,6 +382,10 @@ export type ConversationSessionState = {
   /** Time to first token in milliseconds. 0 until the first content
    *  or thinking delta arrives, then frozen for the iteration. */
   streamTtftMs: number;
+  /** 本轮请求是否处于非流式模式（无增量 chunk，按完整响应统计吞吐与耗时）。 */
+  streamIsNonStreaming: boolean;
+  /** 非流式模式下最近一次已完成响应的端到端耗时（毫秒）。 */
+  streamLastResponseMs: number;
   /** TTFT of the first model iteration in the active run. */
   runTtftMs: number;
   /** 本次 run 所有模型请求的 TTFT 之和与请求数（平均 TTFT = 总和 / 次数）。 */
@@ -461,6 +465,10 @@ export type ConversationSessionRef = {
   /** Latest values reported by the current model iteration. */
   iterationTokenCount: number;
   iterationElapsedMs: number;
+  /** 非流式多轮工具循环期间保留本轮累计输出 token 与模型响应总耗时，避免下轮开始清零成 `--`。 */
+  isNonStreamingRun?: boolean;
+  nonStreamingTokenCount?: number;
+  nonStreamingElapsedMs?: number;
   directoryId?: string;
   /** Runtime-only analysis root captured for this session; not an authorization scope. */
   analysisWorkspaceRoot?: string;
@@ -1136,6 +1144,10 @@ export type UseChatConversationResult = {
   streamElapsedMs: number;
   /** Time to first token in milliseconds. */
   streamTtftMs: number;
+  /** 本轮请求是否处于非流式模式。 */
+  streamIsNonStreaming: boolean;
+  /** 非流式模式下最近一次已完成响应的耗时（毫秒）。 */
+  streamLastResponseMs: number;
   /** TTFT captured from the first model iteration in the active run. */
   runTtftMs: number;
   /** First checkpoint in the active conversation. */

@@ -495,6 +495,14 @@ const RAW_GROUPS: RawGroup[] = [
         ["method", "请求方式"],
       ],
       [
+        "api.field.supportsStream",
+        "field",
+        "settings.apiSupportsStream",
+        "Supports streaming",
+        ["api.tab.llm"],
+        ["stream", "streaming", "non-streaming", "流式", "非流式", "串流"],
+      ],
+      [
         "api.field.systemPrompts",
         "field",
         "settings.apiSystemPrompts",

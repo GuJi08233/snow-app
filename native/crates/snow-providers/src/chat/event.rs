@@ -118,6 +118,89 @@ pub(super) fn process_sse_event_block(
     }
 }
 
+/// Process a complete non-streaming Chat Completions JSON body.
+/// Falls back to SSE block splitting if a gateway ignored `stream: false`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn process_chat_non_streaming_body(
+    body: &str,
+    content_chunks: &mut Vec<String>,
+    thinking_chunks: &mut Vec<String>,
+    tool_calls: &mut Vec<Value>,
+    tool_call_positions_by_index: &mut HashMap<usize, usize>,
+    response_id: &mut String,
+    response_model: &mut String,
+    response_status: &mut String,
+    token_usage: &mut ChatTokenUsage,
+    tool_args_delta: &mut String,
+    stream_finished: &mut bool,
+    finish_reason_seen: &mut bool,
+    failure: &mut Option<ProviderFailure>,
+) {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Ok(event) = serde_json::from_str::<Value>(trimmed) {
+        if event.is_object() {
+            if let Err(process_error) = process_chat_completion_event(
+                &event,
+                content_chunks,
+                thinking_chunks,
+                tool_calls,
+                tool_call_positions_by_index,
+                response_id,
+                response_model,
+                response_status,
+                token_usage,
+                tool_args_delta,
+                finish_reason_seen,
+            ) {
+                *failure = Some(process_error);
+                tool_calls.clear();
+                tool_call_positions_by_index.clear();
+                tool_args_delta.clear();
+                *response_status = String::from("failed");
+                *stream_finished = true;
+                return;
+            }
+            if event.get("choices").is_some() || *finish_reason_seen {
+                *stream_finished = true;
+            }
+            return;
+        }
+    }
+
+    crate::api::sse::split_sse_blocks(body, |block| {
+        process_sse_event_block(
+            block,
+            content_chunks,
+            thinking_chunks,
+            tool_calls,
+            tool_call_positions_by_index,
+            response_id,
+            response_model,
+            response_status,
+            token_usage,
+            tool_args_delta,
+            stream_finished,
+            finish_reason_seen,
+            failure,
+        );
+        *stream_finished
+    });
+}
+
+fn push_chat_message_content(value: Option<&Value>, content_chunks: &mut Vec<String>) {
+    match value {
+        Some(Value::Array(parts)) => {
+            for part in parts {
+                push_trimmed_string(part.get("text"), content_chunks);
+            }
+        }
+        other => push_trimmed_string(other, content_chunks),
+    }
+}
+
 /// Process a single parsed Chat Completions SSE event.
 #[allow(clippy::too_many_arguments)]
 fn process_chat_completion_event(
@@ -171,8 +254,9 @@ fn process_chat_completion_event(
             }
 
             if let Some(message) = choice.get("message") {
-                push_trimmed_string(message.get("content"), content_chunks);
+                push_chat_message_content(message.get("content"), content_chunks);
                 push_reasoning_text(Some(message), thinking_chunks);
+                collect_tool_call_argument_delta(message, tool_args_delta);
                 collect_tool_calls(
                     message.get("tool_calls"),
                     tool_calls,
@@ -361,4 +445,110 @@ fn merge_tool_call_field(key: &str, target: &mut Value, delta: &Value) {
 
 fn is_ignorable_tool_call_delta_value(value: &Value) -> bool {
     value.is_null() || value.as_str().is_some_and(str::is_empty)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chat_non_streaming_parses_message_reasoning_tools_and_usage() {
+        let body = r#"{
+            "id": "chatcmpl-123",
+            "model": "gpt-4.1",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": "Hello non-stream",
+                    "reasoning_content": "Thinking step",
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "read_file", "arguments": "{\"path\":\"a.rs\"}"}
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }],
+            "usage": {"prompt_tokens": 12, "completion_tokens": 34}
+        }"#;
+
+        let mut content = Vec::new();
+        let mut thinking = Vec::new();
+        let mut tool_calls = Vec::new();
+        let mut positions = HashMap::new();
+        let mut id = String::new();
+        let mut model = String::new();
+        let mut status = String::from("completed");
+        let mut usage = ChatTokenUsage::default();
+        let mut tool_args = String::new();
+        let mut finished = false;
+        let mut finish_seen = false;
+        let mut failure = None;
+
+        process_chat_non_streaming_body(
+            body,
+            &mut content,
+            &mut thinking,
+            &mut tool_calls,
+            &mut positions,
+            &mut id,
+            &mut model,
+            &mut status,
+            &mut usage,
+            &mut tool_args,
+            &mut finished,
+            &mut finish_seen,
+            &mut failure,
+        );
+
+        assert!(finished);
+        assert!(finish_seen);
+        assert!(failure.is_none());
+        assert_eq!(id, "chatcmpl-123");
+        assert_eq!(model, "gpt-4.1");
+        assert_eq!(status, "tool_calls");
+        assert_eq!(content.join(""), "Hello non-stream");
+        assert_eq!(thinking.join(""), "Thinking step");
+        assert_eq!(tool_calls.len(), 1);
+        assert_eq!(tool_args, r#"{"path":"a.rs"}"#);
+        assert_eq!(usage.input_tokens, 12);
+        assert_eq!(usage.output_tokens, 34);
+    }
+
+    #[test]
+    fn chat_non_streaming_falls_back_to_sse_if_gateway_streams_anyway() {
+        let body = "data: {\"id\":\"c1\",\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\ndata: [DONE]\n\n";
+        let mut content = Vec::new();
+        let mut thinking = Vec::new();
+        let mut tool_calls = Vec::new();
+        let mut positions = HashMap::new();
+        let mut id = String::new();
+        let mut model = String::new();
+        let mut status = String::from("completed");
+        let mut usage = ChatTokenUsage::default();
+        let mut tool_args = String::new();
+        let mut finished = false;
+        let mut finish_seen = false;
+        let mut failure = None;
+
+        process_chat_non_streaming_body(
+            body,
+            &mut content,
+            &mut thinking,
+            &mut tool_calls,
+            &mut positions,
+            &mut id,
+            &mut model,
+            &mut status,
+            &mut usage,
+            &mut tool_args,
+            &mut finished,
+            &mut finish_seen,
+            &mut failure,
+        );
+
+        assert!(finished);
+        assert_eq!(content.join(""), "Hi");
+    }
 }

@@ -35,15 +35,18 @@ pub(crate) async fn run_chat_round(
     let mut chat_messages = vec![json!({"role": "system", "content": system_content})];
     chat_messages.extend(messages.iter().cloned());
 
+    let supports_stream = config_json_supports_stream(&api_config.config_json);
     let mut payload = json!({
         "model": model,
         "messages": chat_messages,
-        "stream": true,
-        // 与主流程一致：流式末尾携带用量，供用量记录统计
-        "stream_options": {"include_usage": true},
+        "stream": supports_stream,
         "tools": tools_as_openai_chat_json(tools),
         "tool_choice": "auto",
     });
+    if supports_stream {
+        // 与主流程一致：流式末尾携带用量，供用量记录统计
+        payload["stream_options"] = json!({"include_usage": true});
+    }
 
     // 与主流程（api/chat/payload.rs）保持一致：
     // max_tokens 遵循用户配置、思考模型的 reasoning_effort 跟随
@@ -64,28 +67,50 @@ pub(crate) async fn run_chat_round(
     let mut reasoning_chunks: Vec<String> = Vec::new();
     let mut tool_calls_by_index: BTreeMap<usize, Value> = BTreeMap::new();
     let mut usage = ChatTokenUsage::default();
-    send_streaming_sse_request(
-        &client,
-        &endpoint,
-        build_header_map(api_key, custom_headers)?,
-        &payload,
-        retry_options,
-        executor.label(),
-        "chat",
-        |event| {
-            if let Some(event_usage) = event.get("usage").filter(|value| value.is_object()) {
-                usage = extract_chat_token_usage(event_usage);
-            }
-            merge_chat_stream_event(
-                &event,
-                &mut content_chunks,
-                &mut reasoning_chunks,
-                &mut tool_calls_by_index,
-            );
-            Ok(())
-        },
-    )
-    .await?;
+    let on_event = |event: Value| -> Result<()> {
+        if let Some(message) = extract_provider_event_error("Chat", &event) {
+            return Err(Error::from_reason(message));
+        }
+        if let Some(event_usage) = event.get("usage").filter(|value| value.is_object()) {
+            usage = extract_chat_token_usage(event_usage);
+        }
+        merge_chat_stream_event(
+            &event,
+            &mut content_chunks,
+            &mut reasoning_chunks,
+            &mut tool_calls_by_index,
+        );
+        Ok(())
+    };
+    if supports_stream {
+        send_streaming_sse_request(
+            &client,
+            &endpoint,
+            build_header_map(api_key, custom_headers)?,
+            &payload,
+            retry_options,
+            executor.label(),
+            "chat",
+            on_event,
+        )
+        .await?;
+    } else {
+        send_non_streaming_json_request(
+            &client,
+            &endpoint,
+            build_header_map(api_key, custom_headers)?,
+            &payload,
+            retry_options,
+            std::time::Duration::from_secs(resolve_request_timeout_sec(
+                api_config.stream_idle_timeout_sec,
+                false,
+            )),
+            executor.label(),
+            "chat",
+            on_event,
+        )
+        .await?;
+    }
 
     let mut message = json!({
         "role": "assistant",
@@ -288,10 +313,11 @@ pub(crate) async fn run_responses_round(
     let mut input = Vec::new();
     input.extend(messages.iter().cloned());
 
+    let supports_stream = config_json_supports_stream(&api_config.config_json);
     let mut payload = json!({
         "model": model,
         "input": input,
-        "stream": true,
+        "stream": supports_stream,
         "store": false,
         "include": ["reasoning.encrypted_content"],
         "tools": tools_as_openai_responses_json(tools),
@@ -320,33 +346,55 @@ pub(crate) async fn run_responses_round(
     let mut output_text = String::new();
     let mut completed_response: Option<Value> = None;
     let mut usage = ChatTokenUsage::default();
-    send_streaming_sse_request(
-        &client,
-        &endpoint,
-        build_header_map(api_key, custom_headers)?,
-        &payload,
-        retry_options,
-        executor.label(),
-        "responses",
-        |event| {
-            // response.completed 的 response.usage，或完整响应形态的顶层 usage
-            let usage_source = event
-                .get("response")
-                .filter(|response| response.get("usage").is_some_and(Value::is_object))
-                .or_else(|| event.get("usage").is_some_and(Value::is_object).then_some(&event));
-            if let Some(source) = usage_source {
-                usage = extract_responses_token_usage(source);
-            }
-            merge_responses_stream_event(
-                &event,
-                &mut output_items,
-                &mut output_text,
-                &mut completed_response,
-            );
-            Ok(())
-        },
-    )
-    .await?;
+    let on_event = |event: Value| -> Result<()> {
+        if let Some(message) = extract_provider_event_error("Responses", &event) {
+            return Err(Error::from_reason(message));
+        }
+        // response.completed 的 response.usage，或完整响应形态的顶层 usage
+        let usage_source = event
+            .get("response")
+            .filter(|response| response.get("usage").is_some_and(Value::is_object))
+            .or_else(|| event.get("usage").is_some_and(Value::is_object).then_some(&event));
+        if let Some(source) = usage_source {
+            usage = extract_responses_token_usage(source);
+        }
+        merge_responses_stream_event(
+            &event,
+            &mut output_items,
+            &mut output_text,
+            &mut completed_response,
+        );
+        Ok(())
+    };
+    if supports_stream {
+        send_streaming_sse_request(
+            &client,
+            &endpoint,
+            build_header_map(api_key, custom_headers)?,
+            &payload,
+            retry_options,
+            executor.label(),
+            "responses",
+            on_event,
+        )
+        .await?;
+    } else {
+        send_non_streaming_json_request(
+            &client,
+            &endpoint,
+            build_header_map(api_key, custom_headers)?,
+            &payload,
+            retry_options,
+            std::time::Duration::from_secs(resolve_request_timeout_sec(
+                api_config.stream_idle_timeout_sec,
+                false,
+            )),
+            executor.label(),
+            "responses",
+            on_event,
+        )
+        .await?;
+    }
 
     let body = completed_response.unwrap_or_else(|| {
         json!({
@@ -403,9 +451,12 @@ pub(crate) async fn run_responses_round(
     tool_calls.retain(|call| !call.name.is_empty());
 
     if tool_calls.is_empty() {
-        // 顶层 output_text 是最终 assistant 正文的拼接，作为兜底。
-        if let Some(output_text) = body.get("output_text").and_then(Value::as_str) {
-            text.push_str(output_text);
+        // 顶层 output_text 是最终 assistant 正文的拼接，仅在 output 未产出正文时作为兜底，
+        // 避免非流式同时携带 output 与 output_text 时正文被重复拼接两遍。
+        if text.is_empty() {
+            if let Some(output_text) = body.get("output_text").and_then(Value::as_str) {
+                text.push_str(output_text);
+            }
         }
         return Ok((AgentRound::Done(text), usage));
     }
@@ -501,9 +552,10 @@ pub(crate) async fn run_anthropic_round(
     let override_model = model;
     let model = strip_one_m_context_marker(model);
 
+    let supports_stream = config_json_supports_stream(&api_config.config_json);
     let mut payload = json!({
         "model": model,
-        "stream": true,
+        "stream": supports_stream,
         "messages": messages,
         "tools": tools_as_anthropic_json(tools),
     });
@@ -551,42 +603,64 @@ pub(crate) async fn run_anthropic_round(
     // 用 input_json_delta 累积），最后还原为等价于非流式响应的 body。
     let mut blocks_by_index: BTreeMap<usize, Value> = BTreeMap::new();
     let mut usage = ChatTokenUsage::default();
-    send_streaming_sse_request(
-        &client,
-        &endpoint,
-        build_anthropic_header_map(api_key, custom_headers, enable_one_m_context)?,
-        &payload,
-        retry_options,
-        executor.label(),
-        "anthropic",
-        |event| {
-            match event.get("type").and_then(Value::as_str) {
-                Some("message_start") => {
-                    if let Some(start_usage) = event.pointer("/message/usage") {
-                        apply_message_start_usage(start_usage, &mut usage);
-                    }
-                }
-                Some("message_delta") => {
-                    if let Some(delta_usage) = event.get("usage").filter(|v| v.is_object()) {
-                        apply_message_delta_usage(delta_usage, &mut usage);
-                    }
-                }
-                // 非流式完整响应：一次给出输入与输出用量
-                _ => {
-                    if let Some(full_usage) = event
-                        .get("usage")
-                        .filter(|_| event.get("content").is_some_and(Value::is_array))
-                    {
-                        apply_message_start_usage(full_usage, &mut usage);
-                        apply_message_delta_usage(full_usage, &mut usage);
-                    }
+    let on_event = |event: Value| -> Result<()> {
+        if let Some(message) = extract_provider_event_error("Anthropic", &event) {
+            return Err(Error::from_reason(message));
+        }
+        match event.get("type").and_then(Value::as_str) {
+            Some("message_start") => {
+                if let Some(start_usage) = event.pointer("/message/usage") {
+                    apply_message_start_usage(start_usage, &mut usage);
                 }
             }
-            merge_anthropic_stream_event(&event, &mut blocks_by_index);
-            Ok(())
-        },
-    )
-    .await?;
+            Some("message_delta") => {
+                if let Some(delta_usage) = event.get("usage").filter(|v| v.is_object()) {
+                    apply_message_delta_usage(delta_usage, &mut usage);
+                }
+            }
+            // 非流式完整响应：一次给出输入与输出用量
+            _ => {
+                if let Some(full_usage) = event
+                    .get("usage")
+                    .filter(|_| event.get("content").is_some_and(Value::is_array))
+                {
+                    apply_message_start_usage(full_usage, &mut usage);
+                    apply_message_delta_usage(full_usage, &mut usage);
+                }
+            }
+        }
+        merge_anthropic_stream_event(&event, &mut blocks_by_index);
+        Ok(())
+    };
+    if supports_stream {
+        send_streaming_sse_request(
+            &client,
+            &endpoint,
+            build_anthropic_header_map(api_key, custom_headers, enable_one_m_context)?,
+            &payload,
+            retry_options,
+            executor.label(),
+            "anthropic",
+            on_event,
+        )
+        .await?;
+    } else {
+        send_non_streaming_json_request(
+            &client,
+            &endpoint,
+            build_anthropic_header_map(api_key, custom_headers, enable_one_m_context)?,
+            &payload,
+            retry_options,
+            std::time::Duration::from_secs(resolve_request_timeout_sec(
+                api_config.stream_idle_timeout_sec,
+                false,
+            )),
+            executor.label(),
+            "anthropic",
+            on_event,
+        )
+        .await?;
+    }
 
     let content_blocks: Vec<Value> = blocks_by_index
         .into_values()
@@ -783,25 +857,59 @@ pub(crate) async fn run_gemini_round(
 
     let client = crate::api::http_client::build_proxied_client().await?;
 
-    // 流式请求（:streamGenerateContent?alt=sse）：合并所有 chunk 的
-    // candidates[0].content.parts，还原为等价于非流式响应的 body。
+    // 与主流程（api/gemini/stream.rs）保持一致：endpoint 模式显式指定了
+    // `:streamGenerateContent` / `alt=sse` / `:generateContent` 时以实际端点为准。
+    let is_streaming =
+        if endpoint.contains(":streamGenerateContent") || endpoint.contains("alt=sse") {
+            true
+        } else if endpoint.contains(":generateContent") {
+            false
+        } else {
+            config_json_supports_stream(&api_config.config_json)
+        };
     let mut parts: Vec<Value> = Vec::new();
     let mut usage = ChatTokenUsage::default();
-    send_streaming_sse_request(
-        &client,
-        &endpoint,
-        build_gemini_header_map(custom_headers)?,
-        &payload,
-        retry_options,
-        executor.label(),
-        "gemini",
-        |event| {
-            apply_gemini_event_usage(&event, &mut usage);
-            merge_gemini_stream_event(&event, &mut parts);
-            Ok(())
-        },
-    )
-    .await?;
+    let on_event = |event: Value| -> Result<()> {
+        if let Some(message) = extract_provider_event_error("Gemini", &event) {
+            return Err(Error::from_reason(message));
+        }
+        let unwrapped = event
+            .get("response")
+            .filter(|v| v.is_object())
+            .unwrap_or(&event);
+        apply_gemini_event_usage(&event, &mut usage);
+        merge_gemini_stream_event(unwrapped, &mut parts);
+        Ok(())
+    };
+    if is_streaming {
+        send_streaming_sse_request(
+            &client,
+            &endpoint,
+            build_gemini_header_map(custom_headers)?,
+            &payload,
+            retry_options,
+            executor.label(),
+            "gemini",
+            on_event,
+        )
+        .await?;
+    } else {
+        send_non_streaming_json_request(
+            &client,
+            &endpoint,
+            build_gemini_header_map(custom_headers)?,
+            &payload,
+            retry_options,
+            std::time::Duration::from_secs(resolve_request_timeout_sec(
+                api_config.stream_idle_timeout_sec,
+                false,
+            )),
+            executor.label(),
+            "gemini",
+            on_event,
+        )
+        .await?;
+    }
 
     let body = json!({
         "candidates": [{
@@ -889,6 +997,10 @@ pub(crate) async fn run_gemini_round(
 /// 依次追加（text 分块与 functionCall 各自成段，usageMetadata 等无 parts
 /// 的 chunk 被忽略）。
 fn merge_gemini_stream_event(event: &Value, parts: &mut Vec<Value>) {
+    let event = event
+        .get("response")
+        .filter(|value| value.is_object())
+        .unwrap_or(event);
     let Some(candidates) = event.get("candidates").and_then(Value::as_array) else {
         return;
     };
@@ -902,4 +1014,85 @@ fn merge_gemini_stream_event(event: &Value, parts: &mut Vec<Value>) {
         return;
     };
     parts.extend(chunk_parts.iter().cloned());
+}
+
+/// 统一检测 HTTP 200 JSON 响应或 SSE 事件中的上游错误信封，避免非流式下
+/// `{"error": ...}` / `{"type": "error"}` / `{"status": "failed"}` 被静默吞成空答案。
+fn extract_provider_event_error(protocol: &str, event: &Value) -> Option<String> {
+    let response = event.get("response").filter(|v| v.is_object());
+    let error_obj = event
+        .get("error")
+        .filter(|v| !v.is_null())
+        .or_else(|| {
+            response
+                .and_then(|r| r.get("error"))
+                .filter(|v| !v.is_null())
+        });
+    let event_type = event.get("type").and_then(Value::as_str).unwrap_or_default();
+    let status = response
+        .and_then(|r| r.get("status"))
+        .or_else(|| event.get("status"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+
+    let is_error = error_obj.is_some()
+        || matches!(event_type, "error" | "response.failed")
+        || status == "failed";
+    if !is_error {
+        return None;
+    }
+
+    let message = error_obj
+        .and_then(|err| {
+            err.get("message")
+                .and_then(Value::as_str)
+                .or_else(|| err.as_str())
+                .or_else(|| err.get("type").and_then(Value::as_str))
+        })
+        .or_else(|| event.get("message").and_then(Value::as_str))
+        .filter(|msg| !msg.trim().is_empty())
+        .unwrap_or("API returned an error response");
+    Some(format!("{protocol} API error: {message}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_event_error_detects_200_error_envelopes_for_all_protocols() {
+        assert_eq!(
+            extract_provider_event_error("Chat", &json!({"error": {"message": "quota exceeded"}}))
+                .as_deref(),
+            Some("Chat API error: quota exceeded")
+        );
+        assert_eq!(
+            extract_provider_event_error(
+                "Anthropic",
+                &json!({"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}})
+            )
+            .as_deref(),
+            Some("Anthropic API error: Overloaded")
+        );
+        assert_eq!(
+            extract_provider_event_error(
+                "Responses",
+                &json!({"status": "failed", "error": {"message": "upstream failure"}})
+            )
+            .as_deref(),
+            Some("Responses API error: upstream failure")
+        );
+        assert_eq!(
+            extract_provider_event_error(
+                "Gemini",
+                &json!({"response": {"error": {"message": "resource exhausted"}}})
+            )
+            .as_deref(),
+            Some("Gemini API error: resource exhausted")
+        );
+        assert_eq!(
+            extract_provider_event_error("Chat", &json!({"choices": [{"message": {"content": "ok"}}]})),
+            None
+        );
+    }
 }

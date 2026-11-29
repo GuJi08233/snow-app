@@ -233,6 +233,63 @@ pub(crate) fn emit_stream_chunk(
     );
 }
 
+/// Emit thinking and content deltas from a completed non-streaming response in
+/// the same order as streaming (thinking first, then content), so the renderer
+/// transitions `isThinkingActive` cleanly from true -> false.
+pub(crate) fn emit_non_streaming_chunks(
+    on_chunk: StreamSink<'_>,
+    content_delta: String,
+    thinking_delta: String,
+    stream_token_count: &mut usize,
+    thinking_tracker: &mut ThinkingStreamTracker,
+    elapsed_ms: i64,
+    ttft_ms: i64,
+) {
+    if !thinking_delta.is_empty() {
+        emit_stream_chunk(
+            on_chunk,
+            String::new(),
+            thinking_delta,
+            stream_token_count,
+            thinking_tracker,
+            elapsed_ms,
+            ttft_ms,
+        );
+    }
+    if !content_delta.is_empty() {
+        emit_stream_chunk(
+            on_chunk,
+            content_delta,
+            String::new(),
+            stream_token_count,
+            thinking_tracker,
+            elapsed_ms,
+            ttft_ms,
+        );
+    }
+}
+
+/// 估算本次响应的输出 token 数（正文 + 思考 + 工具调用载荷），
+/// 用于非流式或上游未返回 `usage.output_tokens` 时的前端吞吐统计兜底。
+pub(crate) fn estimate_response_output_tokens(
+    content: &str,
+    thinking: &str,
+    tool_calls_json: &str,
+) -> i64 {
+    let mut total = 0usize;
+    if !content.is_empty() {
+        total += crate::api::token_counter::count_tokens(content);
+    }
+    if !thinking.is_empty() {
+        total += crate::api::token_counter::count_tokens(thinking);
+    }
+    let trimmed_tools = tool_calls_json.trim();
+    if !trimmed_tools.is_empty() && trimmed_tools != "[]" && trimmed_tools != "null" {
+        total += crate::api::token_counter::count_tokens(trimmed_tools);
+    }
+    total as i64
+}
+
 /// Emit a probe-only chunk that carries just the updated token count.
 ///
 /// Used for tool-call argument deltas, where the argument text is assembled

@@ -548,6 +548,153 @@ pub(super) fn process_responses_sse_event_block(
     (content_delta_out, thinking_delta_out)
 }
 
+/// Process a complete non-streaming Responses API JSON body.
+/// Falls back to SSE block splitting if a gateway ignored `stream: false`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn process_responses_non_streaming_body(
+    body: &str,
+    content_chunks: &mut Vec<String>,
+    thinking_chunks: &mut Vec<String>,
+    tool_calls: &mut Vec<Value>,
+    reasoning_items: &mut Vec<Value>,
+    streaming_tool_items: &mut HashMap<u64, (Value, String)>,
+    tool_args_delta_out: &mut String,
+    response_id: &mut String,
+    response_model: &mut String,
+    response_status: &mut String,
+    token_usage: &mut ChatTokenUsage,
+    completed_response: &mut Option<Value>,
+    stream_completed_normally: &mut bool,
+    reasoning_stream_mode: &mut HashMap<u64, ReasoningStreamMode>,
+    failure_reason: &mut Option<ResponsesFailure>,
+    replay_unsafe: &mut bool,
+) -> (String, String) {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return (String::new(), String::new());
+    }
+
+    if let Ok(event) = serde_json::from_str::<Value>(trimmed) {
+        if event.is_object() {
+            let response = event.get("response").filter(|v| v.is_object()).unwrap_or(&event);
+            if let Some(id) = read_response_string(response, "id")
+                .or_else(|| read_response_string(&event, "response_id"))
+            {
+                *response_id = id;
+            }
+            if let Some(model) = read_response_string(response, "model") {
+                *response_model = model;
+            }
+
+            let event_type = event.get("type").and_then(Value::as_str).unwrap_or_default();
+            let raw_status = read_response_string(response, "status").unwrap_or_default();
+            let has_error = event_type == "error"
+                || event_type == "response.failed"
+                || raw_status == "failed"
+                || event.get("error").is_some_and(|e| !e.is_null())
+                || response.get("error").is_some_and(|e| !e.is_null());
+
+            if has_error {
+                *stream_completed_normally = true;
+                *response_status = String::from("failed");
+                *failure_reason = extract_response_failure_reason(&event)
+                    .or_else(|| Some(ResponsesFailure::from_event(&event)));
+                *completed_response = None;
+                let content = extract_output_text(response);
+                let thinking = extract_response_thinking(response);
+                if !content.is_empty() {
+                    *replay_unsafe = true;
+                    content_chunks.push(content.clone());
+                }
+                if !thinking.is_empty() {
+                    thinking_chunks.push(thinking.clone());
+                }
+                return (content, thinking);
+            }
+
+            let is_response_object = response.get("output").is_some()
+                || response.get("output_text").is_some()
+                || response.get("object").and_then(Value::as_str) == Some("response")
+                || matches!(raw_status.as_str(), "completed" | "incomplete");
+
+            if is_response_object {
+                *stream_completed_normally = true;
+                *response_status = match raw_status.as_str() {
+                    "incomplete" => "incomplete",
+                    "failed" => "failed",
+                    _ => "completed",
+                }
+                .to_string();
+                *token_usage = extract_token_usage(response);
+
+                let content = extract_output_text(response);
+                let thinking = extract_response_thinking(response);
+                if !content.is_empty() {
+                    *replay_unsafe = true;
+                    content_chunks.push(content.clone());
+                }
+                if !thinking.is_empty() {
+                    thinking_chunks.push(thinking.clone());
+                }
+
+                if let Some(output) = response.get("output").and_then(Value::as_array) {
+                    for item in output {
+                        if let Some(args) = item
+                            .get("arguments")
+                            .or_else(|| item.get("input"))
+                            .and_then(Value::as_str)
+                        {
+                            tool_args_delta_out.push_str(args);
+                        }
+                    }
+                }
+
+                if *response_status == "completed" {
+                    collect_tool_calls(response.get("output"), tool_calls);
+                    if !tool_calls.is_empty() {
+                        *replay_unsafe = true;
+                    }
+                }
+                collect_reasoning_items(response.get("output"), reasoning_items);
+
+                let mut snapshot = response.clone();
+                if let Some(object) = snapshot.as_object_mut() {
+                    object.remove("error");
+                }
+                *completed_response = Some(snapshot);
+                return (content, thinking);
+            }
+        }
+    }
+
+    let mut content_delta_out = String::new();
+    let mut thinking_delta_out = String::new();
+    crate::api::sse::split_sse_blocks(body, |block| {
+        let (c, t) = process_responses_sse_event_block(
+            block,
+            content_chunks,
+            thinking_chunks,
+            tool_calls,
+            reasoning_items,
+            streaming_tool_items,
+            tool_args_delta_out,
+            response_id,
+            response_model,
+            response_status,
+            token_usage,
+            completed_response,
+            stream_completed_normally,
+            reasoning_stream_mode,
+            failure_reason,
+            replay_unsafe,
+        );
+        content_delta_out.push_str(&c);
+        thinking_delta_out.push_str(&t);
+        *stream_completed_normally
+    });
+    (content_delta_out, thinking_delta_out)
+}
+
 // ---------------------------------------------------------------------------
 // Token usage extraction
 // ---------------------------------------------------------------------------
@@ -641,7 +788,30 @@ pub(super) fn collect_reasoning_text(value: Option<&Value>, chunks: &mut Vec<Str
                 .and_then(Value::as_str)
                 .is_some_and(|value| value == "reasoning");
             if is_reasoning {
-                collect_text_values(value, chunks);
+                // Full reasoning text (`content`) and `summary` are two
+                // representations of the same thought; prefer `content` when
+                // present so non-streaming responses never duplicate thinking.
+                let before = chunks.len();
+                if let Some(content) = object.get("content") {
+                    collect_text_values(content, chunks);
+                }
+                if chunks.len() == before {
+                    if let Some(summary) = object.get("summary") {
+                        collect_text_values(summary, chunks);
+                    }
+                }
+                if chunks.len() == before {
+                    for key in ["text", "summary_text", "reasoning_text", "value"] {
+                        if let Some(text) = object
+                            .get(key)
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|value| !value.is_empty())
+                        {
+                            chunks.push(text.to_string());
+                        }
+                    }
+                }
                 return;
             }
 
@@ -825,6 +995,21 @@ pub(super) fn collect_output_text(value: Option<&Value>, chunks: &mut Vec<String
             }
         }
         Value::Object(object) => {
+            // Never leak reasoning or tool-call items into visible output text.
+            if let Some(item_type) = object.get("type").and_then(Value::as_str) {
+                if matches!(
+                    item_type,
+                    "reasoning"
+                        | "reasoning_text"
+                        | "summary_text"
+                        | "function_call"
+                        | "tool_call"
+                        | "custom_tool_call"
+                        | "mcp_call"
+                ) {
+                    return;
+                }
+            }
             for key in ["text", "output_text", "value"] {
                 if let Some(text) = object
                     .get(key)
@@ -840,5 +1025,167 @@ pub(super) fn collect_output_text(value: Option<&Value>, chunks: &mut Vec<String
             collect_output_text(object.get("content"), chunks);
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn responses_non_streaming_parses_output_reasoning_tools_and_usage() {
+        let body = r#"{
+            "id": "resp_42",
+            "object": "response",
+            "status": "completed",
+            "model": "gpt-5",
+            "output": [
+                {
+                    "type": "reasoning",
+                    "id": "rs_1",
+                    "summary": [{"type": "summary_text", "text": "Reasoning summary"}],
+                    "encrypted_content": "enc_xyz"
+                },
+                {
+                    "type": "message",
+                    "id": "msg_1",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "Final response"}]
+                },
+                {
+                    "type": "function_call",
+                    "id": "fc_1",
+                    "call_id": "call_1",
+                    "name": "grep",
+                    "arguments": "{\"pattern\":\"foo\"}"
+                }
+            ],
+            "usage": {"input_tokens": 100, "output_tokens": 40}
+        }"#;
+
+        let mut content = Vec::new();
+        let mut thinking = Vec::new();
+        let mut tool_calls = Vec::new();
+        let mut reasoning_items = Vec::new();
+        let mut streaming_tools = HashMap::new();
+        let mut tool_args = String::new();
+        let mut id = String::new();
+        let mut model = String::new();
+        let mut status = String::from("completed");
+        let mut usage = ChatTokenUsage::default();
+        let mut completed = None;
+        let mut done = false;
+        let mut mode = HashMap::new();
+        let mut failure = None;
+        let mut replay_unsafe = false;
+
+        let (c_delta, t_delta) = process_responses_non_streaming_body(
+            body,
+            &mut content,
+            &mut thinking,
+            &mut tool_calls,
+            &mut reasoning_items,
+            &mut streaming_tools,
+            &mut tool_args,
+            &mut id,
+            &mut model,
+            &mut status,
+            &mut usage,
+            &mut completed,
+            &mut done,
+            &mut mode,
+            &mut failure,
+            &mut replay_unsafe,
+        );
+
+        assert!(done);
+        assert!(failure.is_none());
+        assert_eq!(id, "resp_42");
+        assert_eq!(model, "gpt-5");
+        assert_eq!(status, "completed");
+        assert_eq!(c_delta, "Final response");
+        assert_eq!(t_delta, "Reasoning summary");
+        assert_eq!(tool_calls.len(), 1);
+        assert_eq!(reasoning_items.len(), 1);
+        assert_eq!(usage.input_tokens, 100);
+        assert_eq!(usage.output_tokens, 40);
+        assert!(completed.is_some());
+    }
+
+    #[test]
+    fn responses_non_streaming_never_leaks_reasoning_content_into_output_text() {
+        // Without top-level `output_text`, `extract_output_text` walks `output`.
+        // Reasoning items carrying `content` and `summary` must stay in `thinking`
+        // (preferring `content` without duplicating `summary`) and never leak into `content`.
+        let body = r#"{
+            "id": "resp_reason_1",
+            "object": "response",
+            "status": "completed",
+            "model": "o4-mini",
+            "output": [
+                {
+                    "type": "reasoning",
+                    "id": "rs_99",
+                    "summary": [{"type": "summary_text", "text": "Short summary"}],
+                    "content": [{"type": "reasoning_text", "text": "Full secret chain of thought"}],
+                    "encrypted_content": "enc_keep_for_cache"
+                },
+                {
+                    "type": "message",
+                    "id": "msg_99",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "Clean user answer"}]
+                }
+            ],
+            "usage": {
+                "input_tokens": 200,
+                "output_tokens": 30,
+                "input_tokens_details": {"cached_tokens": 120}
+            }
+        }"#;
+
+        let mut content = Vec::new();
+        let mut thinking = Vec::new();
+        let mut tool_calls = Vec::new();
+        let mut reasoning_items = Vec::new();
+        let mut streaming_tools = HashMap::new();
+        let mut tool_args = String::new();
+        let mut id = String::new();
+        let mut model = String::new();
+        let mut status = String::from("completed");
+        let mut usage = ChatTokenUsage::default();
+        let mut completed = None;
+        let mut done = false;
+        let mut mode = HashMap::new();
+        let mut failure = None;
+        let mut replay_unsafe = false;
+
+        let (c_delta, t_delta) = process_responses_non_streaming_body(
+            body,
+            &mut content,
+            &mut thinking,
+            &mut tool_calls,
+            &mut reasoning_items,
+            &mut streaming_tools,
+            &mut tool_args,
+            &mut id,
+            &mut model,
+            &mut status,
+            &mut usage,
+            &mut completed,
+            &mut done,
+            &mut mode,
+            &mut failure,
+            &mut replay_unsafe,
+        );
+
+        assert!(done);
+        assert_eq!(c_delta, "Clean user answer");
+        assert_eq!(content.join(""), "Clean user answer");
+        assert_eq!(t_delta, "Full secret chain of thought");
+        assert_eq!(thinking.join(""), "Full secret chain of thought");
+        assert_eq!(reasoning_items.len(), 1);
+        assert_eq!(reasoning_items[0]["encrypted_content"], "enc_keep_for_cache");
+        assert_eq!(usage.cache_read_input_tokens, 120);
     }
 }

@@ -571,6 +571,35 @@ export function ApiSettingsFormFields({
               )}
             </div>
           </label>
+          <div className="api-settings-field">
+            <ApiSettingsFieldLabel
+              hint={t("settings.apiSupportsStreamHint", {
+                defaultValue:
+                  "When enabled, LLM requests stream responses incrementally (SSE / WebSocket). Disable to use non-streaming single-response JSON requests.",
+              })}
+            >
+              {t("settings.apiSupportsStream", {
+                defaultValue: "Supports streaming",
+              })}
+            </ApiSettingsFieldLabel>
+            <label className="toggle-switch">
+              <input
+                type="checkbox"
+                checked={data.supportsStream}
+                onChange={changeField("supportsStream")}
+                disabled={disabled}
+                hidden
+              />
+              <span className="toggle-slider" />
+              <span>
+                {t(
+                  data.supportsStream
+                    ? "settings.enabled"
+                    : "settings.disabled",
+                )}
+              </span>
+            </label>
+          </div>
           {(data.requestMethod === "gemini" ||
             data.requestMethod === "interactions") && (
             <div className="api-settings-field">
@@ -661,15 +690,15 @@ export function ApiSettingsFormFields({
                 <label className="toggle-switch">
                   <input
                     type="checkbox"
-                    checked={data.responsesWebSocket}
+                    checked={data.supportsStream && data.responsesWebSocket}
                     onChange={changeField("responsesWebSocket")}
-                    disabled={disabled}
+                    disabled={disabled || !data.supportsStream}
                     hidden
                   />
                   <span className="toggle-slider" />
                   <span>
                     {t(
-                      data.responsesWebSocket
+                      data.supportsStream && data.responsesWebSocket
                         ? "settings.enabled"
                         : "settings.disabled",
                     )}
@@ -1179,15 +1208,28 @@ export function ApiSettingsFormFields({
         </strong>
         <div className="api-settings-form-grid">
           <label className="api-settings-field">
-            <span>
-              {t("settings.apiStreamIdleTimeout", {
-                defaultValue: "Stream idle timeout (s)",
-              })}
-            </span>
+            <ApiSettingsFieldLabel
+              hint={
+                data.supportsStream
+                  ? undefined
+                  : t("settings.apiRequestTimeoutHint", {
+                      defaultValue:
+                        "Max wait time for a non-streaming response. Defaults to 300s when empty.",
+                    })
+              }
+            >
+              {data.supportsStream
+                ? t("settings.apiStreamIdleTimeout", {
+                    defaultValue: "Stream idle timeout (s)",
+                  })
+                : t("settings.apiRequestTimeout", {
+                    defaultValue: "Request timeout (s)",
+                  })}
+            </ApiSettingsFieldLabel>
             <input
               value={data.streamIdleTimeoutSec}
               onChange={changeField("streamIdleTimeoutSec")}
-              placeholder="e.g. 60"
+              placeholder={data.supportsStream ? "e.g. 60" : "e.g. 300"}
               type="number"
               min={0}
               disabled={disabled}
@@ -1231,18 +1273,27 @@ export function ApiSettingsFormFields({
             />
           </label>
           <label className="api-settings-field">
-            <span>
+            <ApiSettingsFieldLabel
+              hint={
+                data.supportsStream
+                  ? undefined
+                  : t("settings.apiPartialRetryNonStreamHint", {
+                      defaultValue:
+                        "Only applies to mid-stream interruptions; inactive when streaming is disabled.",
+                    })
+              }
+            >
               {t("settings.apiPartialRetryMaxChars", {
                 defaultValue: "Partial keep threshold (chars)",
               })}
-            </span>
+            </ApiSettingsFieldLabel>
             <input
               value={data.partialRetryMaxChars}
               onChange={changeField("partialRetryMaxChars")}
               placeholder="1000"
               type="number"
               min={0}
-              disabled={disabled}
+              disabled={disabled || !data.supportsStream}
             />
           </label>
           <div className="api-settings-field api-settings-auto-compress-field">

@@ -1,4 +1,5 @@
 import type {
+  ResponsesApiResult,
   ResponsesApiStreamChunk,
   TokenUsage,
 } from "../../../../../preload/types/api";
@@ -211,6 +212,8 @@ export const resetRunStreamMetrics = (
   ctx.updateSessionField(sessionKey, "streamTokenCount", 0);
   ctx.updateSessionField(sessionKey, "streamElapsedMs", 0);
   ctx.updateSessionField(sessionKey, "streamTtftMs", 0);
+  ctx.updateSessionField(sessionKey, "streamIsNonStreaming", false);
+  ctx.updateSessionField(sessionKey, "streamLastResponseMs", 0);
   ctx.updateSessionField(sessionKey, "runTtftMs", 0);
   ctx.updateSessionField(sessionKey, "runTtftSumMs", 0);
   ctx.updateSessionField(sessionKey, "runRequestCount", 0);
@@ -219,6 +222,9 @@ export const resetRunStreamMetrics = (
   if (refSession) {
     refSession.iterationTokenCount = 0;
     refSession.iterationElapsedMs = 0;
+    refSession.isNonStreamingRun = false;
+    refSession.nonStreamingTokenCount = 0;
+    refSession.nonStreamingElapsedMs = 0;
     refSession.runTokenUsage = null;
     refSession.runTtftSumMs = 0;
     refSession.runRequestCount = 0;
@@ -248,13 +254,85 @@ export const resetIterationStreamMetrics = (
   ctx: ConversationContextValue,
   sessionKey: string,
 ): void => {
-  ctx.updateSessionField(sessionKey, "streamTokenCount", 0);
-  ctx.updateSessionField(sessionKey, "streamElapsedMs", 0);
-  ctx.updateSessionField(sessionKey, "streamTtftMs", 0);
   const refSession = ctx.sessionsRefData.current.get(sessionKey);
   if (refSession) {
     refSession.iterationTokenCount = 0;
     refSession.iterationElapsedMs = 0;
+  }
+  // 非流式多轮工具循环中，本轮等待完整 JSON 响应期间没有任何增量 chunk；
+  // 保留截至上一轮已完成的累计输出 token / 平均吞吐 / 上次响应耗时，避免整个等待期退回 `--`。
+  if (refSession?.isNonStreamingRun) {
+    return;
+  }
+  ctx.updateSessionField(sessionKey, "streamTokenCount", 0);
+  ctx.updateSessionField(sessionKey, "streamElapsedMs", 0);
+  ctx.updateSessionField(sessionKey, "streamTtftMs", 0);
+};
+
+/**
+ * 在单次 `createResponseStream` 返回权威 `ResponsesApiResult` 后同步迭代指标：
+ * - 非流式（`response.isStreaming === false`）：直接按响应中的权威输出 token 与
+ *   端到端耗时累加本轮运行指标，既不依赖异步 `on_chunk`（规避 TSFN/invoke 竞态丢片），
+ *   也让多轮工具调用期间持续展示准确的输出 token、平均 tok/s 与上次响应耗时。
+ * - 流式（`response.isStreaming !== false`）：若末批异步 chunk 因竞态丢失导致
+ *   `streamTokenCount` 仍为 0，则用权威响应字段兜底补齐。
+ */
+export const recordCompletedIterationMetrics = (
+  ctx: ConversationContextValue,
+  sessionKey: string,
+  response: Pick<
+    ResponsesApiResult,
+    "isStreaming" | "totalDurationMs" | "streamTokenCount" | "tokenUsage"
+  >,
+): void => {
+  const iterTokens =
+    (response.tokenUsage?.outputTokens ?? 0) > 0
+      ? response.tokenUsage.outputTokens
+      : Math.max(0, response.streamTokenCount ?? 0);
+  const iterDurationMs = Math.max(0, response.totalDurationMs ?? 0);
+  const refSession = ctx.sessionsRefData.current.get(sessionKey);
+
+  if (response.isStreaming === false) {
+    const nextTotalTokens =
+      (refSession?.nonStreamingTokenCount ?? 0) + iterTokens;
+    const nextTotalElapsedMs =
+      (refSession?.nonStreamingElapsedMs ?? 0) + iterDurationMs;
+    if (refSession) {
+      refSession.isNonStreamingRun = true;
+      refSession.nonStreamingTokenCount = nextTotalTokens;
+      refSession.nonStreamingElapsedMs = nextTotalElapsedMs;
+    }
+    ctx.updateSessionField(sessionKey, "streamIsNonStreaming", true);
+    ctx.updateSessionField(sessionKey, "streamTtftMs", 0);
+    if (iterDurationMs > 0) {
+      ctx.updateSessionField(
+        sessionKey,
+        "streamLastResponseMs",
+        iterDurationMs,
+      );
+    }
+    if (nextTotalTokens > 0) {
+      ctx.updateSessionField(sessionKey, "streamTokenCount", nextTotalTokens);
+    }
+    if (nextTotalElapsedMs > 0) {
+      ctx.updateSessionField(sessionKey, "streamElapsedMs", nextTotalElapsedMs);
+    }
+    return;
+  }
+
+  if (response.isStreaming === true) {
+    if (refSession) {
+      refSession.isNonStreamingRun = false;
+    }
+    ctx.updateSessionField(sessionKey, "streamIsNonStreaming", false);
+    const currentTokens =
+      ctx.sessionsRef.current?.[sessionKey]?.streamTokenCount ?? 0;
+    if (currentTokens === 0 && iterTokens > 0) {
+      ctx.updateSessionField(sessionKey, "streamTokenCount", iterTokens);
+      if (iterDurationMs > 0) {
+        ctx.updateSessionField(sessionKey, "streamElapsedMs", iterDurationMs);
+      }
+    }
   }
 };
 
@@ -551,16 +629,22 @@ export const createStreamChunkHandler = (
   const applyChunkToSession = (
     chunk: ResponsesApiStreamChunk,
     thinkingActive: boolean | null,
+    forceMetricsUpdate = false,
   ): void => {
     const runTokenCount = iterationTokenBase + chunk.streamTokenCount;
     const runElapsedMs = iterationElapsedBase + chunk.elapsedMs;
-    // ref 同步累加（后续迭代依赖），context 字段走降频。
+    // ref 同步累加（后续迭代依赖），context 字段走降频（flush 时强制落地，避免末批指标被节流吞掉）。
     if (refSession) {
       refSession.iterationTokenCount = runTokenCount;
       refSession.iterationElapsedMs = runElapsedMs;
     }
     const now = Date.now();
-    if (now - lastMetricsAt >= METRICS_UPDATE_INTERVAL_MS) {
+    // 非流式会话的累计 token / 耗时由 recordCompletedIterationMetrics 按权威响应更新，
+    // 避免单轮 chunk 的估算值把跨轮累计覆盖回退。
+    if (
+      !refSession?.isNonStreamingRun &&
+      (forceMetricsUpdate || now - lastMetricsAt >= METRICS_UPDATE_INTERVAL_MS)
+    ) {
       lastMetricsAt = now;
       ctx.updateSessionField(sessionKey, "streamTokenCount", runTokenCount);
       ctx.updateSessionField(sessionKey, "streamElapsedMs", runElapsedMs);
@@ -613,7 +697,10 @@ export const createStreamChunkHandler = (
     );
   };
 
-  const applyMergedBatch = (batch: ResponsesApiStreamChunk[]): void => {
+  const applyMergedBatch = (
+    batch: ResponsesApiStreamChunk[],
+    forceMetricsUpdate = false,
+  ): void => {
     const merged = mergeStreamChunks(batch);
     applyChunkToSession(
       {
@@ -632,6 +719,7 @@ export const createStreamChunkHandler = (
         retrying: false,
       },
       merged.thinkingActive,
+      forceMetricsUpdate,
     );
   };
 
@@ -641,7 +729,7 @@ export const createStreamChunkHandler = (
       return;
     }
     const batch = pendingChunks.splice(0, pendingChunks.length);
-    applyMergedBatch(batch);
+    applyMergedBatch(batch, true);
   };
 
   const scheduleFlush = (): void => {

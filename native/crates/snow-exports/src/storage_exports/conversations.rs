@@ -715,6 +715,9 @@ pub async fn store_manual_tool_exchange(
             },
             persisted_user_message_ids: exchange.persisted_user_message_ids,
             persisted_assistant_message_id: exchange.persisted_assistant_message_id,
+            total_duration_ms: None,
+            is_streaming: None,
+            stream_token_count: None,
         })
     })
     .await

@@ -78,6 +78,7 @@ export const ChatFloatIsland = ({
     isAborting,
     isPaused,
     streamTokenCount,
+    streamIsNonStreaming,
     streamStartedAt,
     runTokenUsage,
     fileChangeStats,
@@ -156,14 +157,19 @@ export const ChatFloatIsland = ({
         : null,
     [streamFileChanges],
   );
-  // run 累计用量 + 当前迭代流式探针，近似本次运行的总 token 消耗
+  // run 累计用量 + 当前迭代流式探针，近似本次运行的总 token 消耗；
+  // 非流式下 streamTokenCount 本身已是已完成轮次的累计输出（已计入 runTokenUsage），避免重复累加。
   const runTokenTotal = runTokenUsage
     ? runTokenUsage.inputTokens +
       runTokenUsage.outputTokens +
       runTokenUsage.cacheCreationInputTokens +
       runTokenUsage.cacheReadInputTokens
     : 0;
-  const liveTokenTotal = runTokenTotal + streamTokenCount;
+  const liveTokenTotal = streamIsNonStreaming
+    ? runTokenTotal > 0
+      ? runTokenTotal
+      : streamTokenCount
+    : runTokenTotal + streamTokenCount;
 
   // 单行状态项：思考/工具优先，无则显示"生成中"兜底，随后是文件、token、耗时
   const tickerItems = useMemo<TickerItem[]>(() => {

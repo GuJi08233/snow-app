@@ -7,7 +7,7 @@
 
 mod event;
 pub mod payload;
-mod stream;
+pub(crate) mod stream;
 
 pub use event::{apply_message_delta_usage, apply_message_start_usage};
 
@@ -25,7 +25,7 @@ use crate::api::responses::{
 };
 use crate::api::retry::{
     classify_final_stream_warning, resolve_empty_response_terminal,
-    resolve_stream_idle_timeout_sec, FinalStreamWarningDisposition, RetryOptions,
+    resolve_request_timeout_sec, FinalStreamWarningDisposition, RetryOptions,
 };
 use crate::storage::services::app_logs::{
     log_api_error, log_api_warning, maybe_log_api_request_for_conversation,
@@ -194,8 +194,10 @@ async fn create_anthropic_response_async(
         api_config.retry_base_delay_ms,
         api_config.partial_retry_max_chars,
     );
+    let supports_stream =
+        crate::api::config::config_json_supports_stream(&api_config.config_json);
     let stream_idle_timeout_sec =
-        resolve_stream_idle_timeout_sec(api_config.stream_idle_timeout_sec);
+        resolve_request_timeout_sec(api_config.stream_idle_timeout_sec, supports_stream);
 
     let request_payload_json = serde_json::to_string(&payload).unwrap_or_default();
     maybe_log_api_request_for_conversation(
@@ -261,7 +263,15 @@ async fn create_anthropic_response_async(
         database_path.clone(),
         "anthropic".to_string(),
         endpoint.clone(),
-        serde_json::to_string(&response_body_json).unwrap_or_default(),
+        if streamed_response.status == "failed" {
+            streamed_response
+                .failure
+                .as_ref()
+                .map(|failure| failure.raw_json())
+                .unwrap_or_else(|| "{}".to_string())
+        } else {
+            serde_json::to_string(&response_body_json).unwrap_or_default()
+        },
         prepared_request.conversation_id.clone(),
         api_key.to_string(),
     )
@@ -269,7 +279,15 @@ async fn create_anthropic_response_async(
 
     // See chat/mod.rs: assistant raw_events are not needed for replay, so we
     // skip serializing the full SSE chunk array to avoid DB bloat.
-    let raw_response_json = "{}";
+    let failure_reason = streamed_response
+        .failure
+        .as_ref()
+        .and_then(|failure| failure.reason());
+    let raw_response_json = streamed_response
+        .failure
+        .as_ref()
+        .map(|failure| failure.raw_json())
+        .unwrap_or_else(|| "{}".to_string());
     let transport_interruption_reason = streamed_response
         .interruption_reason
         .filter(|reason| reason.is_transport());
@@ -279,12 +297,19 @@ async fn create_anthropic_response_async(
         || streamed_response.tool_calls_json != "[]";
     // 空响应重试预算耗尽：把「正常收尾但零载荷」显式标记为 empty_response /
     // retry_exhausted，避免落库后与正常完成同形（前端与日志都无从分辨）。
-    let (terminal_reason, terminal_outcome) = resolve_empty_response_terminal(
-        &streamed_response.status,
-        streamed_response.interruption_reason,
-        streamed_response.recovery_outcome,
-        has_response_payload,
-    );
+    let (terminal_reason, terminal_outcome) = if streamed_response.status == "failed" {
+        (
+            streamed_response.interruption_reason,
+            streamed_response.recovery_outcome,
+        )
+    } else {
+        resolve_empty_response_terminal(
+            &streamed_response.status,
+            streamed_response.interruption_reason,
+            streamed_response.recovery_outcome,
+            has_response_payload,
+        )
+    };
     let interruption_reason = terminal_reason.map(|reason| reason.as_code().to_string());
     let recovery_outcome = terminal_outcome.map(|outcome| outcome.as_code().to_string());
 
@@ -376,6 +401,15 @@ async fn create_anthropic_response_async(
         crate::storage::services::chat_conversations::StoredChatExchange::default()
     };
 
+    let stream_token_count = if streamed_response.token_usage.output_tokens > 0 {
+        streamed_response.token_usage.output_tokens
+    } else {
+        crate::api::common::estimate_response_output_tokens(
+            &streamed_response.content,
+            &streamed_response.thinking,
+            &streamed_response.tool_calls_json,
+        )
+    };
     Ok(ResponsesApiResult {
         id: streamed_response.id,
         conversation_id: prepared_request.conversation_id,
@@ -388,7 +422,7 @@ async fn create_anthropic_response_async(
         status: streamed_response.status,
         interruption_reason,
         recovery_outcome,
-        failure_reason: None,
+        failure_reason,
         failure_kind: None,
         tool_calls_json: streamed_response.tool_calls_json,
         token_usage: TokenUsage {
@@ -399,5 +433,8 @@ async fn create_anthropic_response_async(
         },
         persisted_user_message_ids: persisted_exchange.user_message_ids,
         persisted_assistant_message_id: persisted_exchange.assistant_message_id,
+        total_duration_ms: Some(streamed_response.total_duration_ms),
+        is_streaming: Some(supports_stream),
+        stream_token_count: Some(stream_token_count),
     })
 }

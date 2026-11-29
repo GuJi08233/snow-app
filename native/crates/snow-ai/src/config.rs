@@ -79,6 +79,14 @@ pub fn effective_max_tokens(api_config: &ApiConfigRecord, model_id: &str) -> Opt
         .or(api_config.max_tokens)
 }
 
+/// 读取流式传输开关（`snowcfg.supportsStream`，缺省为 `true` 保持向后兼容）。
+pub fn config_json_supports_stream(config_json: &str) -> bool {
+    serde_json::from_str::<Value>(config_json)
+        .ok()
+        .and_then(|parsed| parsed.get("snowcfg")?.get("supportsStream")?.as_bool())
+        .unwrap_or(true)
+}
+
 pub struct ActiveApiRequestContext {
     pub database_path: PathBuf,
     pub api_config: ApiConfigRecord,
@@ -295,14 +303,20 @@ fn strip_known_endpoint_suffix(base_url: &str) -> Option<String> {
 }
 
 fn get_known_endpoint_suffix(pathname: &str) -> Option<&str> {
-    for suffix in ["/chat/completions", "/responses", "/messages", "/models"] {
+    for suffix in [
+        "/chat/completions",
+        "/responses",
+        "/messages",
+        "/interactions",
+        "/models",
+    ] {
         if pathname.ends_with(suffix) {
             return Some(suffix);
         }
     }
 
     if let Some(index) = pathname.find("/models/") {
-        if pathname.ends_with(":streamGenerateContent") {
+        if pathname.ends_with(":streamGenerateContent") || pathname.ends_with(":generateContent") {
             return Some(&pathname[index..]);
         }
     }
@@ -322,5 +336,34 @@ fn normalize_pathname(pathname: &str) -> String {
         "/".to_string()
     } else {
         trimmed.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{config_json_supports_stream, resolve_sdk_api_base_url};
+
+    #[test]
+    fn supports_stream_defaults_true_and_respects_explicit_bool() {
+        assert!(config_json_supports_stream("{}"));
+        assert!(config_json_supports_stream("not-json"));
+        assert!(config_json_supports_stream(r#"{"snowcfg":{}}"#));
+        assert!(config_json_supports_stream(
+            r#"{"snowcfg":{"supportsStream":true}}"#
+        ));
+        assert!(!config_json_supports_stream(
+            r#"{"snowcfg":{"supportsStream":false}}"#
+        ));
+    }
+
+    #[test]
+    fn sdk_base_url_strips_gemini_generate_content_suffix() {
+        assert_eq!(
+            resolve_sdk_api_base_url(
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent",
+                "auto"
+            ),
+            "https://generativelanguage.googleapis.com/v1beta"
+        );
     }
 }

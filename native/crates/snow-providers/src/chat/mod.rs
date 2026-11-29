@@ -7,7 +7,7 @@
 
 mod event;
 pub mod payload;
-mod stream;
+pub(crate) mod stream;
 
 pub use event::extract_token_usage as extract_chat_token_usage;
 
@@ -26,7 +26,7 @@ use crate::api::responses::{
 };
 use crate::api::retry::{
     classify_final_stream_warning, resolve_empty_response_terminal,
-    resolve_stream_idle_timeout_sec, FinalStreamWarningDisposition, RetryOptions,
+    resolve_request_timeout_sec, FinalStreamWarningDisposition, RetryOptions,
 };
 use crate::storage::services::app_logs::{
     log_api_warning, maybe_log_api_request_for_conversation,
@@ -210,8 +210,10 @@ async fn create_chat_completion_response_async(
         api_config.retry_base_delay_ms,
         api_config.partial_retry_max_chars,
     );
+    let supports_stream =
+        crate::api::config::config_json_supports_stream(&api_config.config_json);
     let stream_idle_timeout_sec =
-        resolve_stream_idle_timeout_sec(api_config.stream_idle_timeout_sec);
+        resolve_request_timeout_sec(api_config.stream_idle_timeout_sec, supports_stream);
 
     let request_payload_json = serde_json::to_string(&payload).unwrap_or_default();
     maybe_log_api_request_for_conversation(
@@ -430,6 +432,15 @@ async fn create_chat_completion_response_async(
         .await;
     }
 
+    let stream_token_count = if streamed_response.token_usage.output_tokens > 0 {
+        streamed_response.token_usage.output_tokens
+    } else {
+        crate::api::common::estimate_response_output_tokens(
+            &streamed_response.content,
+            &streamed_response.thinking,
+            &streamed_response.tool_calls_json,
+        )
+    };
     Ok(ResponsesApiResult {
         id: streamed_response.id,
         conversation_id: prepared_request.conversation_id,
@@ -453,5 +464,8 @@ async fn create_chat_completion_response_async(
         },
         persisted_user_message_ids: persisted_exchange.user_message_ids,
         persisted_assistant_message_id: persisted_exchange.assistant_message_id,
+        total_duration_ms: Some(streamed_response.total_duration_ms),
+        is_streaming: Some(supports_stream),
+        stream_token_count: Some(stream_token_count),
     })
 }
