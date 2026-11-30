@@ -239,7 +239,9 @@ export const ThinkingBlock = ({
     : isCollapsed
       ? t("chat.thinkingDone")
       : t("chat.thinkingContent");
-  const hasStats = durationMs > 0 || tokenCount > 0;
+  const hasDuration = durationMs > 0;
+  const hasTokens = tokenCount > 0;
+  const hasStats = hasDuration || hasTokens;
 
   const bodyRenderIntervalMs =
     content.length >= THINKING_LONG_TEXT_CHARS
@@ -276,28 +278,42 @@ export const ThinkingBlock = ({
         {hasStats ? (
           <span
             className="thinking-block-meta"
-            title={t("chat.thinkingTokens", { defaultValue: "Tokens" })}
+            title={
+              hasTokens
+                ? t("chat.thinkingTokens", { defaultValue: "Tokens" })
+                : undefined
+            }
           >
-            <Timer
-              size={12}
-              className="thinking-block-meta-icon"
-              aria-hidden="true"
-            />
-            <span className="thinking-block-meta-value">
-              {formatThinkingDuration(durationMs)}
-            </span>
-            <span className="thinking-block-meta-sep" aria-hidden="true">
-              ·
-            </span>
-            <ArrowDown
-              size={12}
-              className="thinking-block-meta-icon"
-              aria-hidden="true"
-            />
-            <span className="thinking-block-meta-value">
-              {formatTokenCount(tokenCount)}
-            </span>
-            <span className="thinking-block-meta-label">tokens</span>
+            {hasDuration ? (
+              <>
+                <Timer
+                  size={12}
+                  className="thinking-block-meta-icon"
+                  aria-hidden="true"
+                />
+                <span className="thinking-block-meta-value">
+                  {formatThinkingDuration(durationMs)}
+                </span>
+              </>
+            ) : null}
+            {hasDuration && hasTokens ? (
+              <span className="thinking-block-meta-sep" aria-hidden="true">
+                ·
+              </span>
+            ) : null}
+            {hasTokens ? (
+              <>
+                <ArrowDown
+                  size={12}
+                  className="thinking-block-meta-icon"
+                  aria-hidden="true"
+                />
+                <span className="thinking-block-meta-value">
+                  {formatTokenCount(tokenCount)}
+                </span>
+                <span className="thinking-block-meta-label">tokens</span>
+              </>
+            ) : null}
           </span>
         ) : null}
         {isThinkingActive && previewText ? (
