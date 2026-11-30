@@ -363,6 +363,11 @@ const SNOWCFG_SCOPE_KEYS: &[KeySpec] = &[
         sensitive: false,
     },
     KeySpec {
+        key: "nonStreamKeepAliveSec",
+        value_type: ValueType::Int,
+        sensitive: false,
+    },
+    KeySpec {
         key: "visionBaseUrl",
         value_type: ValueType::String,
         sensitive: false,
@@ -3076,6 +3081,7 @@ KEY RULES: (1) hookType whitelist: onUserMessage, beforeToolCall, toolConfirmati
                     "basicModel": record.basic_model,
                     "supportsVision": record.supports_vision,
                     "supportsStream": snow_ai::config::config_json_supports_stream(&record.config_json),
+                    "nonStreamKeepAliveSec": snow_ai::config::config_json_non_stream_keep_alive_sec(&record.config_json).unwrap_or(0),
                     "visionBaseUrl": record.vision_base_url,
                     "visionBaseUrlMode": record.vision_base_url_mode,
                     "visionApiKey": imagegen_scope::mask_api_key(&record.vision_api_key),
@@ -3185,6 +3191,15 @@ KEY RULES: (1) hookType whitelist: onUserMessage, beforeToolCall, toolConfirmati
                 "maxContextTokens" => record.max_context_tokens,
                 "maxTokens" => record.max_tokens,
                 "streamIdleTimeoutSec" => record.stream_idle_timeout_sec,
+                "nonStreamKeepAliveSec" => serde_json::from_str::<Value>(&record.config_json)
+                    .ok()
+                    .and_then(|parsed| {
+                        parsed
+                            .get("snowcfg")?
+                            .get("nonStreamKeepAliveSec")?
+                            .as_i64()
+                    })
+                    .map(|n| n.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32),
                 "autoCompressThreshold" => record.auto_compress_threshold,
                 "maxRetries" => record.max_retries,
                 "retryBaseDelayMs" => record.retry_base_delay_ms,
@@ -3229,6 +3244,7 @@ KEY RULES: (1) hookType whitelist: onUserMessage, beforeToolCall, toolConfirmati
         let max_context_tokens = int_field("maxContextTokens");
         let max_tokens = int_field("maxTokens");
         let stream_idle_timeout_sec = int_field("streamIdleTimeoutSec");
+        let non_stream_keep_alive_sec = int_field("nonStreamKeepAliveSec");
         let enable_auto_compress = bool_field("enableAutoCompress", true);
         let auto_compress_threshold = int_field("autoCompressThreshold");
         let max_retries = int_field("maxRetries");
@@ -3261,6 +3277,7 @@ KEY RULES: (1) hookType whitelist: onUserMessage, beforeToolCall, toolConfirmati
                 "maxContextTokens": max_context_tokens,
                 "maxTokens": max_tokens,
                 "streamIdleTimeoutSec": stream_idle_timeout_sec,
+                "nonStreamKeepAliveSec": non_stream_keep_alive_sec,
                 "enableAutoCompress": enable_auto_compress,
                 "autoCompressThreshold": auto_compress_threshold,
                 "maxRetries": max_retries,
@@ -4296,7 +4313,7 @@ SCOPE REFERENCE:
 15. skills (delegated to the skills config service): key=skillId; value {enabled: bool} toggles a skill, {url, location: "global"|"project"} installs from GitHub; delete uninstalls (requires confirmed).
 16. Logs are read with action=logs (Snow App SQLite). ~/.snow/log/ belongs to Snow CLI and is not exposed here.
 17. personalization (~/.snow/ROLE.md): key=role; plain markdown, not JSON; get returns the full text, set replaces the whole file (value must be a string; takes effect in the next conversation), delete removes it (restores default rules, requires confirmed).
-18. apiProfiles (app DB): key=profileName; value={displayName?, baseUrl?, baseUrlMode?, apiKey?, requestMethod?, advancedModel?, basicModel?, supportsVision?, supportsStream?, visionBaseUrl?, visionApiKey?, visionRequestMethod?, visionModel?, maxContextTokens?, maxTokens?, isActive?, customHeaderSchemeId?, ...}. An empty or omitted apiKey/visionApiKey ALWAYS keeps the existing key (create keyless profiles first, fill the key later); isActive:true switches the active profile immediately; omitted fields keep current values; configJson is generated automatically; delete removes a profile (requires confirmed; if none is active afterwards one remaining profile is activated).
+18. apiProfiles (app DB): key=profileName; value={displayName?, baseUrl?, baseUrlMode?, apiKey?, requestMethod?, advancedModel?, basicModel?, supportsVision?, supportsStream?, nonStreamKeepAliveSec?, visionBaseUrl?, visionApiKey?, visionRequestMethod?, visionModel?, maxContextTokens?, maxTokens?, isActive?, customHeaderSchemeId?, ...}. An empty or omitted apiKey/visionApiKey ALWAYS keeps the existing key (create keyless profiles first, fill the key later); isActive:true switches the active profile immediately; omitted fields keep current values; configJson is generated automatically; delete removes a profile (requires confirmed; if none is active afterwards one remaining profile is activated).
 19. userscripts (app DB + ~/.snowapp/browser-script/): key=scriptId ("new" creates one). RECOMMENDED install flow: write the full source with the filesystem server first, then set value={sourcePath: "/abs/path/script.user.js"} — the backend reads the file, avoiding huge tool args; small scripts may use {raw: "..."}; {enabled: bool} toggles; {values: {...}} writes GM_* persisted values and {deleteValues: [...]} removes them; get returns metadata + full source + GM values; delete uninstalls (DB row + file, requires confirmed).
 20. customHeaderSchemes (app DB, live): key=schemeId ("new" generates an id); value={name?, headers?, isActive?, sortOrder?}; headers is {headerName: value} MERGED into the existing headers (null removes a header); name is required for a new scheme; isActive:true activates it exclusively, and an API profile with an empty customHeaderSchemeId then uses the active scheme; header values are masked on read and support the {{session_id}} placeholder; delete reports affectedProfiles (requires confirmed).
 21. mcpServers (app DB, live, project-level supported): key=server name ("new" creates one from value.name; renaming is unsupported); value={name?, type?("stdio"|"sse"|"http"), url?, command?, args?, env?, headers?, enabled?, timeoutMs?, deferLoading?} MERGED into the record (stdio needs command, http/sse need url; servers written here use source=manual so the Snow CLI sync never deletes them); deferLoading=true keeps the server's tool schemas out of the request context and makes them searchable via toolSearch-discover; value.tools={toolName:bool} or value.disabledTools=[...] flips tool-level switches; env/headers values are masked on read; delete removes one server (requires confirmed). Changes apply at the next tool discovery; a live MCP session may need an app restart or reconnect.

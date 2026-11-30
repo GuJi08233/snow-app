@@ -36,6 +36,8 @@ export type ApiConfigFormData = {
   /** 输出上限是否跟随模型（snowcfg.maxTokensFollowModel）。 */
   maxTokensFollowModel: boolean;
   streamIdleTimeoutSec: string;
+  /** 非流式连接保活 Ping 间隔（秒，snowcfg.nonStreamKeepAliveSec；留空默认 90，0=关闭）。 */
+  nonStreamKeepAliveSec: string;
   enableAutoCompress: boolean;
   autoCompressThreshold: string;
   /** 异步压缩（snowcfg.asyncCompress）：阈值不高于 50% 时可开启。 */

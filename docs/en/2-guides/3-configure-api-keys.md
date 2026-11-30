@@ -52,7 +52,7 @@ When the main model does not support vision, turn off the **Supports vision** sw
 
 ### Optional Configuration
 
-- **Supports streaming (`supportsStream`)**: enabled by default for incremental SSE / WebSocket streaming; disable to use non-streaming single-response JSON requests for conversations and auxiliary LLM requests under this profile (Responses WebSocket mode is skipped when disabled);
+- **Supports streaming (`supportsStream`)**: enabled by default for incremental SSE / WebSocket streaming; disable to use non-streaming single-response JSON requests for conversations and auxiliary LLM requests under this profile (Responses WebSocket mode is skipped when disabled), waiting without client-side timeout cutoff and using keep-alive ping (`nonStreamKeepAliveSec`, default `90`s) to maintain long connections;
 - **System prompt**: choose from saved system prompts, or inherit the global profile setting;
 - **Custom header scheme**: choose a scheme defined in `custom-headers.json`, with the option to "inherit global" or "use none";
 - **Auto-compress**: when `enableAutoCompress` is on, history messages are automatically compressed when context usage reaches the threshold `autoCompressThreshold` (percentage);
@@ -77,6 +77,7 @@ Some advanced parameters can be configured in the Runtime area of the UI (such a
 | `maxContextTokens`              | Max context tokens                                                                                                     |
 | `maxTokens`                     | Max tokens per generation                                                                                              |
 | `streamIdleTimeoutSec`          | Stream response idle timeout (seconds), 60 when empty; 300 or more is recommended for large attachments or slow relays |
+| `nonStreamKeepAliveSec`         | Non-streaming keep-alive ping interval (seconds), 90 when empty, 0 disables HTTP/2 PING; non-streaming has no client-side timeout cutoff |
 | `maxRetries`                    | Max request retries                                                                                                    |
 | `retryDelayMs`                  | Retry interval (milliseconds); 0 uses exponential backoff                                                              |
 | `showThinking`                  | Whether to show the thinking process                                                                                   |

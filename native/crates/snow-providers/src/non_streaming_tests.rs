@@ -751,3 +751,136 @@ async fn interactions_non_streaming_e2e_preserves_previous_id_and_cached_usage()
     assert_eq!(result.thinking, "Plan step");
     assert_eq!(result.token_usage.cache_read_input_tokens, 75);
 }
+
+#[tokio::test]
+async fn chat_non_streaming_waits_past_stream_idle_timeout_without_cutoff() {
+    use std::time::Duration;
+
+    let response_json = json!({
+        "id": "chatcmpl-slow",
+        "model": "test-model",
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": "Delayed non-stream answer"},
+            "finish_reason": "stop"
+        }],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+    })
+    .to_string();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let request_count = Arc::new(Mutex::new(0usize));
+    let count_bg = Arc::clone(&request_count);
+
+    tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            *count_bg.lock().expect("lock count") += 1;
+            // Exceed the 1s stream_idle_timeout_sec before replying: non-streaming
+            // must wait without client-side truncation.
+            tokio::time::sleep(Duration::from_millis(1250)).await;
+            let http_response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                response_json.len(),
+                response_json
+            );
+            let _ = stream.write_all(http_response.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+
+    let client = crate::api::http_client::apply_non_streaming_keep_alive(
+        reqwest::Client::builder().no_proxy(),
+        Some(crate::api::http_client::DEFAULT_NON_STREAM_KEEP_ALIVE_SEC),
+    )
+    .build()
+    .expect("build keep-alive client");
+
+    let payload = json!({
+        "model": "test-model",
+        "messages": [{"role": "user", "content": "Think slowly"}],
+        "stream": false
+    });
+
+    let result = crate::chat::stream::collect_chat_completions_stream(
+        &client,
+        PathBuf::from("nonexistent.db"),
+        &format!("http://{addr}/v1/chat/completions"),
+        "sk-test",
+        &HashMap::new(),
+        payload,
+        &PluginToolGuard::empty(Protocol::Chat),
+        StreamSink::new(None),
+        &CancellationToken::new(),
+        &fast_retry_options(),
+        1,
+    )
+    .await
+    .expect("slow non-streaming response should not time out");
+
+    assert_eq!(*request_count.lock().expect("lock count"), 1);
+    assert_eq!(result.content, "Delayed non-stream answer");
+    assert_eq!(result.status, "completed");
+}
+
+#[tokio::test]
+async fn chat_non_streaming_cancels_promptly_while_waiting_for_response() {
+    use std::time::{Duration, Instant};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+
+    let server_handle = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+    });
+
+    let client = crate::api::http_client::apply_non_streaming_keep_alive(
+        reqwest::Client::builder().no_proxy(),
+        Some(crate::api::http_client::DEFAULT_NON_STREAM_KEEP_ALIVE_SEC),
+    )
+    .build()
+    .expect("build keep-alive client");
+
+    let cancel = CancellationToken::new();
+    let cancel_trigger = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        cancel_trigger.cancel();
+    });
+
+    let started = Instant::now();
+    let result = crate::chat::stream::collect_chat_completions_stream(
+        &client,
+        PathBuf::from("nonexistent.db"),
+        &format!("http://{addr}/v1/chat/completions"),
+        "sk-test",
+        &HashMap::new(),
+        json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "Hold open"}],
+            "stream": false
+        }),
+        &PluginToolGuard::empty(Protocol::Chat),
+        StreamSink::new(None),
+        &cancel,
+        &fast_retry_options(),
+        1,
+    )
+    .await
+    .expect("cancelled non-streaming request should resolve cleanly");
+
+    server_handle.abort();
+    assert_eq!(result.status, "cancelled");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "cancellation should return promptly, took {:?}",
+        started.elapsed()
+    );
+}
+

@@ -2697,9 +2697,9 @@ export const zhCN = {
   "settings.apiVisionMaxConcurrencyHint":
     "描述附件图片时最多并行分析的图片数，留空默认 8（1-8）。",
   "settings.apiStreamIdleTimeout": "流式空闲超时（秒）",
-  "settings.apiRequestTimeout": "请求超时（秒）",
-  "settings.apiRequestTimeoutHint":
-    "非流式单次响应的最大等待时长，留空默认 300 秒。",
+  "settings.apiNonStreamKeepAlive": "保活 Ping 间隔（秒）",
+  "settings.apiNonStreamKeepAliveHint":
+    "非流式请求不做客户端超时截断，持续等待服务端响应或报错。定期发送 HTTP/2 PING（并配合 TCP Keep-Alive 兜底）保持长连接活跃及探测死链；留空默认 90 秒，填 0 关闭 HTTP/2 PING。",
   "settings.apiMaxRetries": "最大重试次数",
   "settings.apiRetryBaseDelayMs": "重试延迟（毫秒）",
   "settings.apiRetryBaseDelayMsHint":

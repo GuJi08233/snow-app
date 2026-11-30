@@ -27,7 +27,7 @@ use crate::api::responses::{
 };
 use crate::api::retry::{
     classify_final_stream_warning, resolve_empty_response_terminal,
-    resolve_request_timeout_sec, FinalStreamWarningDisposition, RetryOptions,
+    resolve_stream_idle_timeout_sec, FinalStreamWarningDisposition, RetryOptions,
 };
 use crate::storage::services::app_logs::{
     log_api_error, log_api_warning, maybe_log_api_request_for_conversation,
@@ -138,9 +138,6 @@ async fn create_gemini_response_async(
     );
     crate::api::oauth::provider::apply_request_headers(&api_config, &mut custom_headers);
 
-    let client = crate::api::http_client::build_proxied_client()
-        .await
-        .map_err(|error| Error::from_reason(format!("Failed to create HTTP client: {}", error)))?;
     let skip_context = request.skip_context.unwrap_or(false);
     let mut prepared_messages = prepared_request.messages;
     crate::api::vision::textify_images_in_messages(
@@ -212,8 +209,24 @@ async fn create_gemini_response_async(
     );
     let supports_stream =
         crate::api::config::config_json_supports_stream(&api_config.config_json);
+    let effective_is_streaming =
+        if endpoint.contains(":streamGenerateContent") || endpoint.contains("alt=sse") {
+            true
+        } else if endpoint.contains(":generateContent") {
+            false
+        } else {
+            supports_stream
+        };
+    let non_stream_keep_alive_sec =
+        crate::api::config::config_json_non_stream_keep_alive_sec(&api_config.config_json);
+    let client = crate::api::http_client::build_proxied_client_for_stream_mode(
+        effective_is_streaming,
+        non_stream_keep_alive_sec,
+    )
+    .await
+    .map_err(|error| Error::from_reason(format!("Failed to create HTTP client: {}", error)))?;
     let stream_idle_timeout_sec =
-        resolve_request_timeout_sec(api_config.stream_idle_timeout_sec, supports_stream);
+        resolve_stream_idle_timeout_sec(api_config.stream_idle_timeout_sec);
     let request_payload_json = serde_json::to_string(&payload).unwrap_or_default();
     maybe_log_api_request_for_conversation(
         database_path.clone(),

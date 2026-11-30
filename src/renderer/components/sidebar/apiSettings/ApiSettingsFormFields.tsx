@@ -1207,34 +1207,44 @@ export function ApiSettingsFormFields({
           {t("settings.formRuntime", { defaultValue: "Runtime" })}
         </strong>
         <div className="api-settings-form-grid">
-          <label className="api-settings-field">
-            <ApiSettingsFieldLabel
-              hint={
-                data.supportsStream
-                  ? undefined
-                  : t("settings.apiRequestTimeoutHint", {
-                      defaultValue:
-                        "Max wait time for a non-streaming response. Defaults to 300s when empty.",
-                    })
-              }
-            >
-              {data.supportsStream
-                ? t("settings.apiStreamIdleTimeout", {
-                    defaultValue: "Stream idle timeout (s)",
-                  })
-                : t("settings.apiRequestTimeout", {
-                    defaultValue: "Request timeout (s)",
-                  })}
-            </ApiSettingsFieldLabel>
-            <input
-              value={data.streamIdleTimeoutSec}
-              onChange={changeField("streamIdleTimeoutSec")}
-              placeholder={data.supportsStream ? "e.g. 60" : "e.g. 300"}
-              type="number"
-              min={0}
-              disabled={disabled}
-            />
-          </label>
+          {data.supportsStream ? (
+            <label className="api-settings-field">
+              <ApiSettingsFieldLabel>
+                {t("settings.apiStreamIdleTimeout", {
+                  defaultValue: "Stream idle timeout (s)",
+                })}
+              </ApiSettingsFieldLabel>
+              <input
+                value={data.streamIdleTimeoutSec}
+                onChange={changeField("streamIdleTimeoutSec")}
+                placeholder="e.g. 60"
+                type="number"
+                min={0}
+                disabled={disabled}
+              />
+            </label>
+          ) : (
+            <label className="api-settings-field">
+              <ApiSettingsFieldLabel
+                hint={t("settings.apiNonStreamKeepAliveHint", {
+                  defaultValue:
+                    "Non-streaming requests wait for the server without client-side timeout cutoff. Sends periodic HTTP/2 PING frames (with TCP keep-alive fallback) to keep long connections active and detect dead links. Defaults to 90s when empty; set 0 to disable HTTP/2 PING.",
+                })}
+              >
+                {t("settings.apiNonStreamKeepAlive", {
+                  defaultValue: "Keep-alive ping interval (s)",
+                })}
+              </ApiSettingsFieldLabel>
+              <input
+                value={data.nonStreamKeepAliveSec}
+                onChange={changeField("nonStreamKeepAliveSec")}
+                placeholder="e.g. 90"
+                type="number"
+                min={0}
+                disabled={disabled}
+              />
+            </label>
+          )}
           <label className="api-settings-field">
             <span>
               {t("settings.apiMaxRetries", {

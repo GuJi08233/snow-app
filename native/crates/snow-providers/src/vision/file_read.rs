@@ -89,11 +89,14 @@ pub async fn describe_image_file(
             conversation_id,
         )
         .await;
-    let client = crate::api::http_client::build_proxied_client()
-        .await
-        .map_err(|error| {
-            Error::from_reason(format!("Failed to create vision HTTP client: {error}"))
-        })?;
+    let client = crate::api::http_client::build_proxied_client_for_stream_mode(
+        vision_config.effective_supports_stream(),
+        vision_config.non_stream_keep_alive_sec,
+    )
+    .await
+    .map_err(|error| {
+        Error::from_reason(format!("Failed to create vision HTTP client: {error}"))
+    })?;
 
     // 大图先降采样再送视觉模型（与主请求同一策略），避免 20MB 级原图拖垮
     // 发送阶段；降采样仅处理 PNG / JPEG，其余格式与未超限图片原样发送。

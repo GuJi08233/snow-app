@@ -14,14 +14,15 @@ pub(crate) use crate::api::anthropic::payload::{
 };
 pub(crate) use crate::api::chat::payload::build_chat_reasoning_effort;
 pub(crate) use crate::api::config::{
-    config_json_supports_stream, effective_max_tokens, get_active_api_request_context,
-    normalize_base_url, resolve_basic_model, resolve_sdk_api_base_url,
+    config_json_non_stream_keep_alive_sec, config_json_supports_stream, effective_max_tokens,
+    get_active_api_request_context, normalize_base_url, resolve_basic_model,
+    resolve_sdk_api_base_url,
 };
 pub(crate) use crate::api::gemini::payload::{
     build_gemini_thinking_config, resolve_gemini_endpoint,
 };
 pub(crate) use crate::api::responses::payload::build_responses_reasoning;
-pub(crate) use crate::api::retry::{resolve_request_timeout_sec, RetryOptions};
+pub(crate) use crate::api::retry::RetryOptions;
 pub(crate) use crate::api::sse::{send_non_streaming_json_request, send_streaming_sse_request};
 pub(crate) use crate::api::anthropic::{apply_message_delta_usage, apply_message_start_usage};
 pub(crate) use crate::api::chat::extract_chat_token_usage;

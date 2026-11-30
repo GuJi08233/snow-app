@@ -90,11 +90,14 @@ pub async fn textify_images_in_messages(
             conversation_id,
         )
         .await;
-    let client = crate::api::http_client::build_proxied_client()
-        .await
-        .map_err(|error| {
-            Error::from_reason(format!("Failed to create vision HTTP client: {error}"))
-        })?;
+    let client = crate::api::http_client::build_proxied_client_for_stream_mode(
+        vision_config.effective_supports_stream(),
+        vision_config.non_stream_keep_alive_sec,
+    )
+    .await
+    .map_err(|error| {
+        Error::from_reason(format!("Failed to create vision HTTP client: {error}"))
+    })?;
 
     for message in messages.iter_mut() {
         // 工具结果消息：视觉文本化必须同时作用到 `tool_results_json` 的每个
@@ -202,11 +205,28 @@ pub(crate) struct VisionApiConfig {
     retry_options: RetryOptions,
     /// 流式传输开关（`snowcfg.supportsStream`，缺省为 `true`）。
     supports_stream: bool,
-    /// 流式空闲超时 / 非流式等待超时（秒），至少 60 秒。
+    /// 流式空闲超时（秒），至少 60 秒；非流式不设客户端请求/读体超时，改走保活 Ping。
     timeout_sec: u64,
+    /// 非流式 HTTP/2 PING 保活间隔（秒，`snowcfg.nonStreamKeepAliveSec`，默认 90，None 表示关闭）。
+    non_stream_keep_alive_sec: Option<u64>,
 }
 
 impl VisionApiConfig {
+    /// 结合 endpoint 模式（如 Gemini 显式指定 `:generateContent`）解析本次视觉请求的实际流式状态。
+    pub(crate) fn effective_supports_stream(&self) -> bool {
+        if matches!(self.request_method.as_str(), "gemini" | "interactions")
+            && self.base_url_mode == "endpoint"
+        {
+            if self.base_url.contains(":streamGenerateContent") || self.base_url.contains("alt=sse")
+            {
+                return true;
+            }
+            if self.base_url.contains(":generateContent") {
+                return false;
+            }
+        }
+        self.supports_stream
+    }
     pub(crate) fn from(
         api_config: &ApiConfigRecord,
         custom_headers: &HashMap<String, String>,
@@ -299,11 +319,11 @@ impl VisionApiConfig {
         );
         let supports_stream =
             crate::api::config::config_json_supports_stream(&api_config.config_json);
-        let timeout_sec = crate::api::retry::resolve_request_timeout_sec(
-            api_config.stream_idle_timeout_sec,
-            supports_stream,
-        )
-        .max(VISION_STREAM_IDLE_TIMEOUT_SEC);
+        let timeout_sec =
+            crate::api::retry::resolve_stream_idle_timeout_sec(api_config.stream_idle_timeout_sec)
+                .max(VISION_STREAM_IDLE_TIMEOUT_SEC);
+        let non_stream_keep_alive_sec =
+            crate::api::config::config_json_non_stream_keep_alive_sec(&api_config.config_json);
 
         Ok(Self {
             request_method,
@@ -321,6 +341,7 @@ impl VisionApiConfig {
             retry_options,
             supports_stream,
             timeout_sec,
+            non_stream_keep_alive_sec,
         })
     }
 }

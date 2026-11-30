@@ -2698,9 +2698,9 @@ export const zhTW = {
   "settings.apiVisionMaxConcurrencyHint":
     "描述附件圖片時最多並行分析的圖片數，留空預設 8（1-8）。",
   "settings.apiStreamIdleTimeout": "串流閒置逾時（秒）",
-  "settings.apiRequestTimeout": "請求逾時（秒）",
-  "settings.apiRequestTimeoutHint":
-    "非串流單次回應的最大等待時長，留空預設 300 秒。",
+  "settings.apiNonStreamKeepAlive": "保活 Ping 間隔（秒）",
+  "settings.apiNonStreamKeepAliveHint":
+    "非串流請求不做用戶端逾時截斷，持續等待伺服器回應或報錯。定期發送 HTTP/2 PING（並搭配 TCP Keep-Alive 兜底）保持長連線活躍及偵測斷鏈；留空預設 90 秒，填 0 關閉 HTTP/2 PING。",
   "settings.apiMaxRetries": "最大重試次數",
   "settings.apiRetryBaseDelayMs": "重試延遲（毫秒）",
   "settings.apiRetryBaseDelayMsHint":

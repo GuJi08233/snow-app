@@ -119,14 +119,14 @@ where
 pub const MAX_NON_STREAM_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 /// Consume an entire non-streaming HTTP response body (single JSON document)
-/// until EOF, respecting first-byte/idle timeouts and cancellation. Once EOF
-/// arrives, the accumulated body is passed once to `process_body`, which
-/// returns `true` if it reached a Provider terminal state.
+/// until EOF, respecting cancellation without imposing a client-side read
+/// timeout (liveness is delegated to HTTP/2 PING + TCP keep-alive and upstream
+/// errors so long non-streaming responses are never truncated prematurely).
+/// Once EOF arrives, the accumulated body is passed once to `process_body`,
+/// which returns `true` if it reached a Provider terminal state.
 pub async fn read_non_streaming_body<S, T, E, F>(
     stream: &mut S,
     cancel_token: &CancellationToken,
-    first_chunk_timeout: Duration,
-    idle_timeout: Duration,
     mut process_body: F,
 ) -> SseStreamEnd<E>
 where
@@ -135,34 +135,29 @@ where
     F: FnMut(&str) -> bool,
 {
     let mut byte_buffer = Vec::new();
-    let mut received_any_chunk = false;
     loop {
-        let timeout = if received_any_chunk {
-            idle_timeout
-        } else {
-            first_chunk_timeout
-        };
-        match next_stream_item_with_idle(stream, cancel_token, timeout).await {
-            StreamReadOutcome::Cancelled => return SseStreamEnd::Cancelled,
-            StreamReadOutcome::Data(chunk) => {
-                received_any_chunk = true;
-                let slice = chunk.as_ref();
-                if byte_buffer.len().saturating_add(slice.len()) > MAX_NON_STREAM_BODY_BYTES {
+        tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => return SseStreamEnd::Cancelled,
+            item = stream.next() => match item {
+                Some(Ok(chunk)) => {
+                    let slice = chunk.as_ref();
+                    if byte_buffer.len().saturating_add(slice.len()) > MAX_NON_STREAM_BODY_BYTES {
+                        return SseStreamEnd::UnexpectedEof;
+                    }
+                    byte_buffer.extend_from_slice(slice);
+                }
+                Some(Err(error)) => return SseStreamEnd::ReadError(error),
+                None => {
+                    if !byte_buffer.is_empty() {
+                        let body = String::from_utf8_lossy(&byte_buffer);
+                        if !body.trim().is_empty() && process_body(&body) {
+                            return SseStreamEnd::ProviderTerminal;
+                        }
+                    }
                     return SseStreamEnd::UnexpectedEof;
                 }
-                byte_buffer.extend_from_slice(slice);
-            }
-            StreamReadOutcome::ReadError(error) => return SseStreamEnd::ReadError(error),
-            StreamReadOutcome::Eof => {
-                if !byte_buffer.is_empty() {
-                    let body = String::from_utf8_lossy(&byte_buffer);
-                    if !body.trim().is_empty() && process_body(&body) {
-                        return SseStreamEnd::ProviderTerminal;
-                    }
-                }
-                return SseStreamEnd::UnexpectedEof;
-            }
-            StreamReadOutcome::IdleTimeout => return SseStreamEnd::IdleTimeout,
+            },
         }
     }
 }
@@ -353,7 +348,8 @@ fn process_sse_event_block(
 
 /// 发送非流式 JSON 请求并把完整响应交给 `on_event` 处理（兼容数组响应，以及
 /// 网关忽略 `stream: false` 仍返回 SSE 帧的兜底场景）。
-/// 连接失败或非 2xx 状态按重试策略重试，与 `send_streaming_sse_request` 保持一致。
+/// 不做客户端侧请求/读体超时截断，依赖调用方保活客户端（HTTP/2 PING + TCP Keep-Alive）
+/// 维持连接并等待上游响应或传输/服务端报错；连接失败、读体失败或非 2xx 状态按重试策略重试。
 #[allow(clippy::too_many_arguments)]
 pub async fn send_non_streaming_json_request(
     client: &reqwest::Client,
@@ -361,25 +357,21 @@ pub async fn send_non_streaming_json_request(
     headers: reqwest::header::HeaderMap,
     payload: &Value,
     retry_options: &RetryOptions,
-    timeout: Duration,
     func: &str,
     provider: &str,
     mut on_event: impl FnMut(Value) -> Result<()>,
 ) -> Result<()> {
     let mut attempt: u32 = 0;
     loop {
-        let send_outcome = tokio::time::timeout(
-            timeout,
-            client
-                .post(endpoint)
-                .headers(headers.clone())
-                .json(payload)
-                .send(),
-        )
-        .await;
-        let response = match send_outcome {
-            Ok(Ok(response)) => response,
-            Ok(Err(error)) => {
+        let response = match client
+            .post(endpoint)
+            .headers(headers.clone())
+            .json(payload)
+            .send()
+            .await
+        {
+            Ok(response) => response,
+            Err(error) => {
                 let error = Error::from_reason(format!("API request failed: {}", error));
                 if !should_retry(&error, attempt, retry_options) {
                     return Err(error);
@@ -390,33 +382,6 @@ pub async fn send_non_streaming_json_request(
                     provider,
                     provider,
                     "connect_error",
-                    attempt,
-                    endpoint,
-                    &error.reason,
-                    backoff_ms,
-                )
-                .await;
-                attempt += 1;
-                tokio::time::sleep(std::time::Duration::from_millis(
-                    backoff_ms.max(0) as u64,
-                ))
-                .await;
-                continue;
-            }
-            Err(_) => {
-                let error = Error::from_reason(format!(
-                    "API request timeout (no response within {}s)",
-                    timeout.as_secs()
-                ));
-                if !should_retry(&error, attempt, retry_options) {
-                    return Err(error);
-                }
-                let backoff_ms = retry_backoff_ms(retry_options, attempt);
-                log_retry_attempt_best_effort(
-                    func,
-                    provider,
-                    provider,
-                    "idle_timeout",
                     attempt,
                     endpoint,
                     &error.reason,
@@ -460,9 +425,9 @@ pub async fn send_non_streaming_json_request(
             continue;
         }
 
-        let body_bytes = match tokio::time::timeout(timeout, response.bytes()).await {
-            Ok(Ok(bytes)) => bytes,
-            Ok(Err(error)) => {
+        let body_bytes = match response.bytes().await {
+            Ok(bytes) => bytes,
+            Err(error) => {
                 let error = Error::from_reason(format!("API response read failed: {}", error));
                 if !should_retry(&error, attempt, retry_options) {
                     return Err(error);
@@ -473,33 +438,6 @@ pub async fn send_non_streaming_json_request(
                     provider,
                     provider,
                     "read_error",
-                    attempt,
-                    endpoint,
-                    &error.reason,
-                    backoff_ms,
-                )
-                .await;
-                attempt += 1;
-                tokio::time::sleep(std::time::Duration::from_millis(
-                    backoff_ms.max(0) as u64,
-                ))
-                .await;
-                continue;
-            }
-            Err(_) => {
-                let error = Error::from_reason(format!(
-                    "API response read timeout ({}s)",
-                    timeout.as_secs()
-                ));
-                if !should_retry(&error, attempt, retry_options) {
-                    return Err(error);
-                }
-                let backoff_ms = retry_backoff_ms(retry_options, attempt);
-                log_retry_attempt_best_effort(
-                    func,
-                    provider,
-                    provider,
-                    "idle_timeout",
                     attempt,
                     endpoint,
                     &error.reason,
@@ -571,19 +509,22 @@ mod tests {
         let mut s = stream::iter(chunks);
         let cancel = CancellationToken::new();
         let mut captured = String::new();
-        let outcome = read_non_streaming_body(
-            &mut s,
-            &cancel,
-            Duration::from_secs(5),
-            Duration::from_secs(5),
-            |body| {
-                captured = body.to_string();
-                true
-            },
-        )
+        let outcome = read_non_streaming_body(&mut s, &cancel, |body| {
+            captured = body.to_string();
+            true
+        })
         .await;
         assert!(matches!(outcome, SseStreamEnd::ProviderTerminal));
         assert_eq!(captured, r#"{"choices":[{"message":{"content":"ok"}}]}"#);
+    }
+
+    #[tokio::test]
+    async fn read_non_streaming_body_honors_cancellation() {
+        let mut s = stream::pending::<std::result::Result<Vec<u8>, std::io::Error>>();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let outcome = read_non_streaming_body(&mut s, &cancel, |_| true).await;
+        assert!(matches!(outcome, SseStreamEnd::Cancelled));
     }
 
     #[test]

@@ -157,40 +157,76 @@ pub(crate) async fn collect_interactions_stream(
                 .json(&payload)
                 .send();
 
-            let result = tokio::select! {
-                biased;
-                _ = cancel_token.cancelled() => {
-                    return Ok(InteractionsStreamResult {
-                        id: String::new(),
-                        content: String::new(),
-                        thinking: String::new(),
-                        model: String::new(),
-                        status: String::from("cancelled"),
-                        interruption_reason: None,
-                        recovery_outcome: None,
-                        token_usage: ChatTokenUsage::default(),
-                        tool_calls_json: "[]".to_string(),
-                        thinking_token_count: thinking_tracker.token_count as i64,
-                        thinking_duration_ms: thinking_tracker.duration_ms(),
-                        total_duration_ms: stream_start.elapsed().as_millis() as i64,
-                    });
+            let result = if is_streaming {
+                tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => {
+                        return Ok(InteractionsStreamResult {
+                            id: String::new(),
+                            content: String::new(),
+                            thinking: String::new(),
+                            model: String::new(),
+                            status: String::from("cancelled"),
+                            interruption_reason: None,
+                            recovery_outcome: None,
+                            token_usage: ChatTokenUsage::default(),
+                            tool_calls_json: "[]".to_string(),
+                            thinking_token_count: thinking_tracker.token_count as i64,
+                            thinking_duration_ms: thinking_tracker.duration_ms(),
+                            total_duration_ms: stream_start.elapsed().as_millis() as i64,
+                        });
+                    }
+                    result = send_future => {
+                        result.map_err(|error| {
+                            let category = if error.is_timeout() {
+                                "network timeout"
+                            } else if error.is_connect() {
+                                "network connection error"
+                            } else {
+                                "network request error"
+                            };
+                            Error::from_reason(format!("Failed to create Interactions stream: {category}"))
+                        })
+                    }
+                    // 半开连接下响应头可能永远不到：以首字节窗口（按请求体体积放宽、
+                    // 随空闲超时次数递增）兜底，超时后按重试策略重试并留痕。
+                    _ = tokio::time::sleep(timeouts.first_byte()) => {
+                        Err(timeouts.send_timeout_error())
+                    }
                 }
-                result = send_future => {
-                    result.map_err(|error| {
-                        let category = if error.is_timeout() {
-                            "network timeout"
-                        } else if error.is_connect() {
-                            "network connection error"
-                        } else {
-                            "network request error"
-                        };
-                        Error::from_reason(format!("Failed to create Interactions stream: {category}"))
-                    })
-                }
-                // 半开连接下响应头可能永远不到：以首字节窗口（按请求体体积放宽、
-                // 随空闲超时次数递增）兜底，超时后按重试策略重试并留痕。
-                _ = tokio::time::sleep(timeouts.first_byte()) => {
-                    Err(timeouts.send_timeout_error())
+            } else {
+                // 非流式不做客户端超时截断：依赖连接保活 Ping（HTTP/2 PING + TCP Keep-Alive）
+                // 维持长连接与探测死链，直到收到响应、服务端/传输层报错或用户主动取消。
+                tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => {
+                        return Ok(InteractionsStreamResult {
+                            id: String::new(),
+                            content: String::new(),
+                            thinking: String::new(),
+                            model: String::new(),
+                            status: String::from("cancelled"),
+                            interruption_reason: None,
+                            recovery_outcome: None,
+                            token_usage: ChatTokenUsage::default(),
+                            tool_calls_json: "[]".to_string(),
+                            thinking_token_count: thinking_tracker.token_count as i64,
+                            thinking_duration_ms: thinking_tracker.duration_ms(),
+                            total_duration_ms: stream_start.elapsed().as_millis() as i64,
+                        });
+                    }
+                    result = send_future => {
+                        result.map_err(|error| {
+                            let category = if error.is_timeout() {
+                                "network timeout"
+                            } else if error.is_connect() {
+                                "network connection error"
+                            } else {
+                                "network request error"
+                            };
+                            Error::from_reason(format!("Failed to create Interactions stream: {category}"))
+                        })
+                    }
                 }
             };
 
@@ -383,8 +419,6 @@ pub(crate) async fn collect_interactions_stream(
             read_non_streaming_body(
                 &mut stream,
                 cancel_token,
-                timeouts.first_byte(),
-                timeouts.idle(),
                 |body| {
                     let content_start_index = content_chunks.len();
                     let thinking_start_index = thinking_chunks.len();

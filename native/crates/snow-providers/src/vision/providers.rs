@@ -536,7 +536,7 @@ async fn send_vision_stream(
 ) -> Result<VisionStreamOutcome> {
     use futures::StreamExt;
 
-    let response = {
+    let response = if supports_stream {
         let send_future = tokio::time::timeout(
             std::time::Duration::from_secs(timeout_sec),
             client.post(endpoint).headers(headers).json(payload).send(),
@@ -551,13 +551,28 @@ async fn send_vision_stream(
             },
             None => send_future.await,
         }
-    }
-    .map_err(|_| {
-        Error::from_reason(format!(
-            "Vision {protocol} stream idle timeout (no response within {timeout_sec}s)"
-        ))
-    })?
-    .map_err(|error| Error::from_reason(format!("Failed to call vision API: {error}")))?;
+        .map_err(|_| {
+            Error::from_reason(format!(
+                "Vision {protocol} stream idle timeout (no response within {timeout_sec}s)"
+            ))
+        })?
+        .map_err(|error| Error::from_reason(format!("Failed to call vision API: {error}")))?
+    } else {
+        // 非流式不做客户端超时截断：依赖连接保活 Ping（HTTP/2 PING + TCP Keep-Alive）
+        // 维持长连接与探测死链，直到收到响应、服务端/传输层报错或用户主动取消。
+        let send_future = client.post(endpoint).headers(headers).json(payload).send();
+        match cancel_token {
+            Some(token) => tokio::select! {
+                biased;
+                _ = token.cancelled() => {
+                    return Err(Error::from_reason("Vision analysis cancelled"));
+                }
+                result = send_future => result,
+            },
+            None => send_future.await,
+        }
+        .map_err(|error| Error::from_reason(format!("Failed to call vision API: {error}")))?
+    };
 
     let status = response.status();
     if !status.is_success() {
@@ -575,10 +590,7 @@ async fn send_vision_stream(
 
     if !supports_stream {
         let body_bytes = {
-            let read_future = tokio::time::timeout(
-                std::time::Duration::from_secs(timeout_sec),
-                response.bytes(),
-            );
+            let read_future = response.bytes();
             match cancel_token {
                 Some(token) => tokio::select! {
                     biased;
@@ -590,11 +602,6 @@ async fn send_vision_stream(
                 None => read_future.await,
             }
         }
-        .map_err(|_| {
-            Error::from_reason(format!(
-                "Vision {protocol} stream idle timeout (no data for {timeout_sec}s)"
-            ))
-        })?
         .map_err(|error| Error::from_reason(format!("Failed to read vision API response: {error}")))?;
 
         let body = String::from_utf8_lossy(&body_bytes);

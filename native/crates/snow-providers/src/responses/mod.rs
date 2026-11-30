@@ -26,7 +26,7 @@ use crate::api::config::resolve_advanced_model;
 use crate::api::conversation::ConversationContextRequest;
 use crate::api::retry::{
     classify_final_stream_warning, resolve_empty_response_terminal,
-    resolve_request_timeout_sec, FinalStreamWarningDisposition, RetryOptions,
+    resolve_stream_idle_timeout_sec, FinalStreamWarningDisposition, RetryOptions,
 };
 use crate::storage::services::app_logs::{
     log_api_warning, maybe_log_api_request_for_conversation,
@@ -478,8 +478,14 @@ async fn create_response_async(
     );
     let supports_stream =
         crate::api::config::config_json_supports_stream(&api_config.config_json);
+    let effective_is_streaming = payload
+        .get("stream")
+        .and_then(Value::as_bool)
+        .unwrap_or(supports_stream);
+    let non_stream_keep_alive_sec =
+        crate::api::config::config_json_non_stream_keep_alive_sec(&api_config.config_json);
     let stream_idle_timeout_sec =
-        resolve_request_timeout_sec(api_config.stream_idle_timeout_sec, supports_stream);
+        resolve_stream_idle_timeout_sec(api_config.stream_idle_timeout_sec);
     let request_payload_json = serde_json::to_string(&payload).unwrap_or_default();
     maybe_log_api_request_for_conversation(
         database_path.clone(),
@@ -497,7 +503,7 @@ async fn create_response_async(
     // 接管连接；逐事件钩子在两条传输上都生效。
     let force_http_transport = crate::api::oauth::plugin::response::requires_http_transport();
     let streamed_response = async {
-        if supports_stream
+        if effective_is_streaming
             && responses_web_socket_enabled(&api_config.config_json)
             && !force_http_transport
         {
@@ -515,11 +521,14 @@ async fn create_response_async(
             )
             .await
         } else {
-            let client = crate::api::http_client::build_proxied_client()
-                .await
-                .map_err(|error| {
-                    Error::from_reason(format!("Failed to create HTTP client: {}", error))
-                })?;
+            let client = crate::api::http_client::build_proxied_client_for_stream_mode(
+                effective_is_streaming,
+                non_stream_keep_alive_sec,
+            )
+            .await
+            .map_err(|error| {
+                Error::from_reason(format!("Failed to create HTTP client: {}", error))
+            })?;
             stream::collect_streaming_response(
                 &client,
                 database_path.clone(),

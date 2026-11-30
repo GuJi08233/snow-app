@@ -13,9 +13,7 @@ use snow_storage_core::app_logs::{insert_app_log, log_api_warning, AppLogInput};
 pub const DEFAULT_MAX_RETRIES: u32 = 5;
 pub const DEFAULT_BASE_DELAY_MS: u64 = 3000;
 pub const DEFAULT_STREAM_IDLE_TIMEOUT_SEC: u64 = 60;
-/// 非流式请求未配置超时时的默认超时（秒）：服务端需完成整段生成后才返回响应头，
-/// 沿用流式 60s 首字节窗口会在长回答或深度思考时频繁误超时并导致重复计费。
-pub const DEFAULT_NON_STREAM_TIMEOUT_SEC: u64 = 300;
+pub use crate::http_client::DEFAULT_NON_STREAM_KEEP_ALIVE_SEC;
 /// 档案 `maxRetries` 的上限。超出部分按此值截断，防止误配极端值导致单个请求被连续重试。
 pub const MAX_RETRIES_LIMIT: u32 = 20;
 /// 档案固定重试间隔（`retryDelayMs`）的上限（毫秒）。
@@ -310,21 +308,17 @@ pub fn resolve_stream_idle_timeout_sec(stream_idle_timeout_sec: Option<i32>) -> 
         .unwrap_or(DEFAULT_STREAM_IDLE_TIMEOUT_SEC)
 }
 
-/// 根据请求模式解析生效超时（秒）：
-/// - 用户显式填写了正整数时始终尊重用户配置；
-/// - 留空时流式默认 60s，非流式默认 300s。
-pub fn resolve_request_timeout_sec(
-    stream_idle_timeout_sec: Option<i32>,
-    is_streaming: bool,
-) -> u64 {
-    stream_idle_timeout_sec
-        .filter(|&v| v > 0)
-        .map(|v| v as u64)
-        .unwrap_or(if is_streaming {
-            DEFAULT_STREAM_IDLE_TIMEOUT_SEC
-        } else {
-            DEFAULT_NON_STREAM_TIMEOUT_SEC
-        })
+/// 解析非流式连接的保活 Ping 间隔（秒）：
+/// - 未配置或负数：默认 90 秒（[`DEFAULT_NON_STREAM_KEEP_ALIVE_SEC`]）；
+/// - 显式配置 0：`None`（关闭 HTTP/2 PING 保活）；
+/// - 正整数：按用户配置生效。
+pub fn resolve_non_stream_keep_alive_sec(configured: Option<i64>) -> Option<u64> {
+    match configured {
+        None => Some(DEFAULT_NON_STREAM_KEEP_ALIVE_SEC),
+        Some(0) => None,
+        Some(v) if v > 0 => Some(v as u64),
+        Some(_) => Some(DEFAULT_NON_STREAM_KEEP_ALIVE_SEC),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1051,30 +1045,20 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        resolve_request_timeout_sec, DEFAULT_NON_STREAM_TIMEOUT_SEC,
-        DEFAULT_STREAM_IDLE_TIMEOUT_SEC,
-    };
+    use super::{resolve_non_stream_keep_alive_sec, DEFAULT_NON_STREAM_KEEP_ALIVE_SEC};
 
     #[test]
-    fn request_timeout_uses_300s_default_for_non_streaming_and_respects_override() {
+    fn non_stream_keep_alive_defaults_to_90s_and_allows_disable_or_override() {
         assert_eq!(
-            resolve_request_timeout_sec(None, true),
-            DEFAULT_STREAM_IDLE_TIMEOUT_SEC
+            resolve_non_stream_keep_alive_sec(None),
+            Some(DEFAULT_NON_STREAM_KEEP_ALIVE_SEC)
         );
         assert_eq!(
-            resolve_request_timeout_sec(Some(0), true),
-            DEFAULT_STREAM_IDLE_TIMEOUT_SEC
+            resolve_non_stream_keep_alive_sec(Some(-5)),
+            Some(DEFAULT_NON_STREAM_KEEP_ALIVE_SEC)
         );
-        assert_eq!(
-            resolve_request_timeout_sec(None, false),
-            DEFAULT_NON_STREAM_TIMEOUT_SEC
-        );
-        assert_eq!(
-            resolve_request_timeout_sec(Some(0), false),
-            DEFAULT_NON_STREAM_TIMEOUT_SEC
-        );
-        assert_eq!(resolve_request_timeout_sec(Some(120), false), 120);
-        assert_eq!(resolve_request_timeout_sec(Some(45), true), 45);
+        assert_eq!(resolve_non_stream_keep_alive_sec(Some(0)), None);
+        assert_eq!(resolve_non_stream_keep_alive_sec(Some(45)), Some(45));
+        assert_eq!(resolve_non_stream_keep_alive_sec(Some(120)), Some(120));
     }
 }

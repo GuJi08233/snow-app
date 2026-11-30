@@ -503,6 +503,14 @@ const RAW_GROUPS: RawGroup[] = [
         ["stream", "streaming", "non-streaming", "流式", "非流式", "串流"],
       ],
       [
+        "api.field.nonStreamKeepAlive",
+        "field",
+        "settings.apiNonStreamKeepAlive",
+        "Keep-alive ping interval (s)",
+        ["api.tab.llm"],
+        ["keep-alive", "keepalive", "ping", "保活", "心跳", "非流式"],
+      ],
+      [
         "api.field.systemPrompts",
         "field",
         "settings.apiSystemPrompts",

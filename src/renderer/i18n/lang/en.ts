@@ -2847,9 +2847,9 @@ export const en = {
   "settings.apiVisionMaxConcurrencyHint":
     "Maximum number of images analyzed in parallel when describing attachments. Defaults to 8 when empty (1-8).",
   "settings.apiStreamIdleTimeout": "Stream idle timeout (s)",
-  "settings.apiRequestTimeout": "Request timeout (s)",
-  "settings.apiRequestTimeoutHint":
-    "Maximum wait time for a non-streaming response. Defaults to 300s when empty.",
+  "settings.apiNonStreamKeepAlive": "Keep-alive ping interval (s)",
+  "settings.apiNonStreamKeepAliveHint":
+    "Non-streaming requests wait for the server without client-side timeout cutoff. Sends periodic HTTP/2 PING frames (with TCP keep-alive fallback) to keep long connections active and detect dead links. Defaults to 90s when empty; set 0 to disable HTTP/2 PING.",
   "settings.apiMaxRetries": "Max retries",
   "settings.apiRetryBaseDelayMs": "Retry delay (ms)",
   "settings.apiRetryBaseDelayMsHint":

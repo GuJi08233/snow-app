@@ -615,18 +615,32 @@ pub(crate) async fn collect_streaming_response(
                 .json(&payload)
                 .send();
 
-            let result = tokio::select! {
-                biased;
-                _ = cancel_token.cancelled() => {
-                    return Ok(cancelled_stream_result(&thinking_tracker, stream_start));
+            let result = if is_streaming {
+                tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => {
+                        return Ok(cancelled_stream_result(&thinking_tracker, stream_start));
+                    }
+                    result = send_future => {
+                        result.map_err(|error| Error::from_reason(format!("Failed to create response stream: {error}")))
+                    }
+                    // 半开连接下响应头可能永远不到：以首字节窗口（按请求体体积放宽、
+                    // 随空闲超时次数递增）兜底，超时后按重试策略重试并留痕。
+                    _ = tokio::time::sleep(timeouts.first_byte()) => {
+                        Err(timeouts.send_timeout_error())
+                    }
                 }
-                result = send_future => {
-                    result.map_err(|error| Error::from_reason(format!("Failed to create response stream: {error}")))
-                }
-                // 半开连接下响应头可能永远不到：以首字节窗口（按请求体体积放宽、
-                // 随空闲超时次数递增）兜底，超时后按重试策略重试并留痕。
-                _ = tokio::time::sleep(timeouts.first_byte()) => {
-                    Err(timeouts.send_timeout_error())
+            } else {
+                // 非流式不做客户端超时截断：依赖连接保活 Ping（HTTP/2 PING + TCP Keep-Alive）
+                // 维持长连接与探测死链，直到收到响应、服务端/传输层报错或用户主动取消。
+                tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => {
+                        return Ok(cancelled_stream_result(&thinking_tracker, stream_start));
+                    }
+                    result = send_future => {
+                        result.map_err(|error| Error::from_reason(format!("Failed to create response stream: {error}")))
+                    }
                 }
             };
 
@@ -785,8 +799,6 @@ pub(crate) async fn collect_streaming_response(
             read_non_streaming_body(
                 &mut stream,
                 cancel_token,
-                timeouts.first_byte(),
-                timeouts.idle(),
                 |body| {
                     let (content_delta, thinking_delta, tool_args_delta) =
                         attempt_state.process_non_streaming_body(body);

@@ -58,7 +58,7 @@ Snow App 通过 **API 档案（Profile）** 管理模型服务商的接入信息
 
 ### 可选配置
 
-- **支持流式（`supportsStream`）**：默认开启，使用 SSE / WebSocket 流式返回；关闭后该档案的对话与辅助 LLM 请求均切换为非流式单次 JSON 请求（此时 Responses WebSocket 模式不生效）；
+- **支持流式（`supportsStream`）**：默认开启，使用 SSE / WebSocket 流式返回；关闭后该档案的对话与辅助 LLM 请求均切换为非流式单次 JSON 请求（此时 Responses WebSocket 模式不生效），且不做客户端超时截断，改用保活 Ping（`nonStreamKeepAliveSec`，默认 90 秒）维持长连接；
 - **系统提示词**：从已保存的系统提示词中选择，也可继承全局档案设置；
 - **自定义请求头方案**：选择 `custom-headers.json` 中定义的 scheme，
   可选"继承全局"或"不使用"；
@@ -99,6 +99,7 @@ token、流式空闲超时、重试次数与延迟），其余参数可直接编
 | `maxContextTokens`              | 最大上下文 token 数                                           |
 | `maxTokens`                     | 单次生成最大 token 数                                         |
 | `streamIdleTimeoutSec`          | 流式响应空闲超时（秒），留空为 60；大附件或慢速中转建议 ≥ 300 |
+| `nonStreamKeepAliveSec`         | 非流式保活 Ping 间隔（秒），留空默认 90，填 0 关闭 HTTP/2 PING；非流式不做客户端超时截断 |
 | `maxRetries`                    | 请求最大重试次数                                              |
 | `retryDelayMs`                  | 重试间隔（毫秒）；留 0 走指数退避                             |
 | `showThinking`                  | 是否展示思考过程                                              |

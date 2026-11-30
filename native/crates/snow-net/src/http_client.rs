@@ -468,6 +468,20 @@ fn linux_distro() -> Option<String> {
     pretty.or(version_id).filter(|v| !v.is_empty())
 }
 
+/// 非流式 HTTP/2 PING 保活默认间隔（秒）。
+pub const DEFAULT_NON_STREAM_KEEP_ALIVE_SEC: u64 = 90;
+/// 非流式 HTTP/2 PING 等待 ACK 超时（秒）：超过此时长未收到对端 ACK 视为链路已静默断开，
+/// 主动断开并上抛错误，避免取消非流请求超时后半开连接永久挂死。
+pub const NON_STREAM_HTTP2_PING_TIMEOUT_SEC: u64 = 20;
+/// 非流式建连超时（秒）：仅约束 TCP/TLS 握手，不限制建连后等待服务端生成响应的时长。
+pub const NON_STREAM_CONNECT_TIMEOUT_SEC: u64 = 30;
+/// 非流式 TCP Keep-Alive 探测间隔上限（秒）：在降级到 HTTP/1.1 时保活传输层并探测死连接；
+/// 即使 H2 PING 配为 90s，TCP 探活也不拉长到超过 30s，避免被常见 60s NAT/防火墙提前静默回收。
+pub const NON_STREAM_TCP_KEEP_ALIVE_MAX_SEC: u64 = 30;
+/// 非流式 TCP Keep-Alive 重发间隔（秒）与重试次数。
+const NON_STREAM_TCP_KEEP_ALIVE_INTERVAL_SEC: u64 = 15;
+const NON_STREAM_TCP_KEEP_ALIVE_RETRIES: u32 = 3;
+
 /// 创建带代理设置的默认 HTTP 客户端。
 ///
 /// 适用于不需要额外自定义（timeout / default_headers 等）的场景。
@@ -478,6 +492,62 @@ pub async fn build_proxied_client() -> Result<reqwest::Client> {
     builder
         .build()
         .map_err(|error| Error::from_reason(format!("Failed to create HTTP client: {error}")))
+}
+
+/// 为非流式客户端注入保活与建连参数（不设请求总超时，避免客户端提前截断长推理响应）。
+///
+/// - `keep_alive_ping_sec = Some(sec)`（`sec > 0`）：启用 HTTP/2 PING 帧（每 `sec` 秒发一次，
+///   仅在有在途请求时发送，ACK 超时 [`NON_STREAM_HTTP2_PING_TIMEOUT_SEC`] 秒）+ TCP Keep-Alive
+///   （空闲 `min(sec, 30)` 秒开始探测，间隔 15s 重试 3 次，兼顾 HTTP/1.1 网关与死链探测）。
+/// - `keep_alive_ping_sec = None`（用户显式设为 0）：关闭 HTTP/2 PING，保留 reqwest 默认 TCP Keep-Alive。
+pub fn apply_non_streaming_keep_alive(
+    builder: reqwest::ClientBuilder,
+    keep_alive_ping_sec: Option<u64>,
+) -> reqwest::ClientBuilder {
+    let builder = builder.connect_timeout(Duration::from_secs(NON_STREAM_CONNECT_TIMEOUT_SEC));
+    match keep_alive_ping_sec.filter(|&sec| sec > 0) {
+        Some(ping_sec) => {
+            let tcp_idle_sec = ping_sec.min(NON_STREAM_TCP_KEEP_ALIVE_MAX_SEC);
+            builder
+                .http2_keep_alive_interval(Some(Duration::from_secs(ping_sec)))
+                .http2_keep_alive_timeout(Duration::from_secs(NON_STREAM_HTTP2_PING_TIMEOUT_SEC))
+                .http2_keep_alive_while_idle(false)
+                .tcp_keepalive(Some(Duration::from_secs(tcp_idle_sec)))
+                .tcp_keepalive_interval(Some(Duration::from_secs(
+                    NON_STREAM_TCP_KEEP_ALIVE_INTERVAL_SEC,
+                )))
+                .tcp_keepalive_retries(Some(NON_STREAM_TCP_KEEP_ALIVE_RETRIES))
+        }
+        None => builder.http2_keep_alive_interval(None),
+    }
+}
+
+/// 创建面向非流式长等待请求的代理 HTTP 客户端：
+/// 不设请求总超时，依赖 HTTP/2 PING 帧与 TCP Keep-Alive 维持连接活跃并探测半开死链。
+pub async fn build_non_streaming_proxied_client(
+    keep_alive_ping_sec: Option<u64>,
+) -> Result<reqwest::Client> {
+    let config = load_proxy_config().await?;
+    let builder = apply_non_streaming_keep_alive(
+        reqwest::Client::builder().user_agent(app_user_agent()),
+        keep_alive_ping_sec,
+    );
+    let builder = config.apply(builder)?;
+    builder
+        .build()
+        .map_err(|error| Error::from_reason(format!("Failed to create HTTP client: {error}")))
+}
+
+/// 按当前请求模式构建代理 HTTP 客户端：流式走默认客户端，非流式启用保活 Ping 客户端。
+pub async fn build_proxied_client_for_stream_mode(
+    is_streaming: bool,
+    non_stream_keep_alive_sec: Option<u64>,
+) -> Result<reqwest::Client> {
+    if is_streaming {
+        build_proxied_client().await
+    } else {
+        build_non_streaming_proxied_client(non_stream_keep_alive_sec).await
+    }
 }
 
 /// 创建带代理设置和自定义超时的 HTTP 客户端。
@@ -493,4 +563,26 @@ pub async fn build_proxied_client_with_timeout(timeout: Duration) -> Result<reqw
     builder
         .build()
         .map_err(|error| Error::from_reason(format!("Failed to create HTTP client: {error}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_streaming_keep_alive_builder_accepts_default_custom_and_disabled() {
+        for ping in [
+            Some(DEFAULT_NON_STREAM_KEEP_ALIVE_SEC),
+            Some(15),
+            Some(0),
+            None,
+        ] {
+            let client =
+                apply_non_streaming_keep_alive(reqwest::Client::builder().no_proxy(), ping).build();
+            assert!(
+                client.is_ok(),
+                "builder should succeed for ping={ping:?}"
+            );
+        }
+    }
 }

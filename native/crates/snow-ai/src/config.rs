@@ -87,6 +87,17 @@ pub fn config_json_supports_stream(config_json: &str) -> bool {
         .unwrap_or(true)
 }
 
+/// 读取非流式保活 Ping 间隔（秒，`snowcfg.nonStreamKeepAliveSec`）：
+/// - 未配置 / `null` / 非法值：默认 90 秒；
+/// - `0`：`None`（关闭 HTTP/2 PING 保活）；
+/// - 正整数：按配置生效。
+pub fn config_json_non_stream_keep_alive_sec(config_json: &str) -> Option<u64> {
+    let configured = serde_json::from_str::<Value>(config_json)
+        .ok()
+        .and_then(|parsed| parsed.get("snowcfg")?.get("nonStreamKeepAliveSec")?.as_i64());
+    snow_net::retry::resolve_non_stream_keep_alive_sec(configured)
+}
+
 pub struct ActiveApiRequestContext {
     pub database_path: PathBuf,
     pub api_config: ApiConfigRecord,
@@ -341,7 +352,10 @@ fn normalize_pathname(pathname: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{config_json_supports_stream, resolve_sdk_api_base_url};
+    use super::{
+        config_json_non_stream_keep_alive_sec, config_json_supports_stream,
+        resolve_sdk_api_base_url,
+    };
 
     #[test]
     fn supports_stream_defaults_true_and_respects_explicit_bool() {
@@ -354,6 +368,28 @@ mod tests {
         assert!(!config_json_supports_stream(
             r#"{"snowcfg":{"supportsStream":false}}"#
         ));
+    }
+
+    #[test]
+    fn non_stream_keep_alive_defaults_to_90s_and_respects_zero_or_override() {
+        assert_eq!(config_json_non_stream_keep_alive_sec("{}"), Some(90));
+        assert_eq!(config_json_non_stream_keep_alive_sec("not-json"), Some(90));
+        assert_eq!(
+            config_json_non_stream_keep_alive_sec(r#"{"snowcfg":{"nonStreamKeepAliveSec":null}}"#),
+            Some(90)
+        );
+        assert_eq!(
+            config_json_non_stream_keep_alive_sec(r#"{"snowcfg":{"nonStreamKeepAliveSec":0}}"#),
+            None
+        );
+        assert_eq!(
+            config_json_non_stream_keep_alive_sec(r#"{"snowcfg":{"nonStreamKeepAliveSec":45}}"#),
+            Some(45)
+        );
+        assert_eq!(
+            config_json_non_stream_keep_alive_sec(r#"{"snowcfg":{"nonStreamKeepAliveSec":-10}}"#),
+            Some(90)
+        );
     }
 
     #[test]

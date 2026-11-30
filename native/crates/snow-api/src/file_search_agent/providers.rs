@@ -60,7 +60,11 @@ pub(crate) async fn run_chat_round(
         payload["reasoning_effort"] = json!(reasoning_effort);
     }
 
-    let client = crate::api::http_client::build_proxied_client().await?;
+    let client = crate::api::http_client::build_proxied_client_for_stream_mode(
+        supports_stream,
+        config_json_non_stream_keep_alive_sec(&api_config.config_json),
+    )
+    .await?;
 
     // 流式请求：把 SSE 增量合并成等价于非流式响应的 message 对象。
     let mut content_chunks: Vec<String> = Vec::new();
@@ -101,10 +105,6 @@ pub(crate) async fn run_chat_round(
             build_header_map(api_key, custom_headers)?,
             &payload,
             retry_options,
-            std::time::Duration::from_secs(resolve_request_timeout_sec(
-                api_config.stream_idle_timeout_sec,
-                false,
-            )),
             executor.label(),
             "chat",
             on_event,
@@ -338,7 +338,11 @@ pub(crate) async fn run_responses_round(
         payload["reasoning"] = reasoning;
     }
 
-    let client = crate::api::http_client::build_proxied_client().await?;
+    let client = crate::api::http_client::build_proxied_client_for_stream_mode(
+        supports_stream,
+        config_json_non_stream_keep_alive_sec(&api_config.config_json),
+    )
+    .await?;
 
     // 流式请求：优先采用 response.completed 事件携带的完整响应对象；
     // 网关不发送该事件时，用 output_item.done / output_text.delta 累积结果。
@@ -385,10 +389,6 @@ pub(crate) async fn run_responses_round(
             build_header_map(api_key, custom_headers)?,
             &payload,
             retry_options,
-            std::time::Duration::from_secs(resolve_request_timeout_sec(
-                api_config.stream_idle_timeout_sec,
-                false,
-            )),
             executor.label(),
             "responses",
             on_event,
@@ -597,7 +597,11 @@ pub(crate) async fn run_anthropic_round(
     // 让多轮工具调用复用缓存前缀。
     apply_last_user_message_cache_control(&mut payload, false, cache_ttl);
 
-    let client = crate::api::http_client::build_proxied_client().await?;
+    let client = crate::api::http_client::build_proxied_client_for_stream_mode(
+        supports_stream,
+        config_json_non_stream_keep_alive_sec(&api_config.config_json),
+    )
+    .await?;
 
     // 流式请求：按 index 合并 content blocks（text 拼接、tool_use 的 input
     // 用 input_json_delta 累积），最后还原为等价于非流式响应的 body。
@@ -651,10 +655,6 @@ pub(crate) async fn run_anthropic_round(
             build_anthropic_header_map(api_key, custom_headers, enable_one_m_context)?,
             &payload,
             retry_options,
-            std::time::Duration::from_secs(resolve_request_timeout_sec(
-                api_config.stream_idle_timeout_sec,
-                false,
-            )),
             executor.label(),
             "anthropic",
             on_event,
@@ -855,8 +855,6 @@ pub(crate) async fn run_gemini_round(
         "generationConfig": generation_config,
     });
 
-    let client = crate::api::http_client::build_proxied_client().await?;
-
     // 与主流程（api/gemini/stream.rs）保持一致：endpoint 模式显式指定了
     // `:streamGenerateContent` / `alt=sse` / `:generateContent` 时以实际端点为准。
     let is_streaming =
@@ -867,6 +865,11 @@ pub(crate) async fn run_gemini_round(
         } else {
             config_json_supports_stream(&api_config.config_json)
         };
+    let client = crate::api::http_client::build_proxied_client_for_stream_mode(
+        is_streaming,
+        config_json_non_stream_keep_alive_sec(&api_config.config_json),
+    )
+    .await?;
     let mut parts: Vec<Value> = Vec::new();
     let mut usage = ChatTokenUsage::default();
     let on_event = |event: Value| -> Result<()> {
@@ -900,10 +903,6 @@ pub(crate) async fn run_gemini_round(
             build_gemini_header_map(custom_headers)?,
             &payload,
             retry_options,
-            std::time::Duration::from_secs(resolve_request_timeout_sec(
-                api_config.stream_idle_timeout_sec,
-                false,
-            )),
             executor.label(),
             "gemini",
             on_event,

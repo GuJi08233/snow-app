@@ -94,6 +94,16 @@ export const extractSupportsStreamFromConfigJson = (
   configJson: string,
 ): boolean => readSnowcfg(configJson).supportsStream !== false;
 
+/** 读取非流式保活 Ping 间隔（秒，snowcfg.nonStreamKeepAliveSec；留空默认 90，0 表示关闭） */
+export const extractNonStreamKeepAliveSecFromConfigJson = (
+  configJson: string,
+): string => {
+  const value = readSnowcfg(configJson).nonStreamKeepAliveSec;
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? String(Math.floor(value))
+    : "";
+};
+
 /** 读取 Responses WebSocket 开关（snowcfg.responsesWebSocket，默认关闭） */
 export const extractResponsesWebSocketFromConfigJson = (
   configJson: string,
@@ -323,6 +333,9 @@ export function apiConfigToForm(config: ApiConfigRecord): ApiConfigFormData {
       config.streamIdleTimeoutSec != null
         ? String(config.streamIdleTimeoutSec)
         : "",
+    nonStreamKeepAliveSec: extractNonStreamKeepAliveSecFromConfigJson(
+      config.configJson,
+    ),
     enableAutoCompress: config.enableAutoCompress ?? true,
     autoCompressThreshold: calculateAutoCompressThresholdPercent(
       config.maxContextTokens,
@@ -446,6 +459,7 @@ export const emptyApiConfigForm = (
   maxContextTokensFollowModel: true,
   maxTokensFollowModel: true,
   streamIdleTimeoutSec: "",
+  nonStreamKeepAliveSec: "",
   enableAutoCompress: true,
   autoCompressThreshold: String(DEFAULT_AUTO_COMPRESS_THRESHOLD_PERCENT),
   asyncCompress: false,
@@ -525,6 +539,12 @@ export function toApiConfigPayload(
       maxTokensFollowModel: data.maxTokensFollowModel,
       streamIdleTimeoutSec:
         parseOptionalInteger(data.streamIdleTimeoutSec) ?? undefined,
+      // 显式写 null 以覆盖既有数值（后端 merge_json_values 省略键会保留旧值），
+      // 从而允许清空输入框恢复默认 90s；0 表示显式关闭 HTTP/2 PING。
+      nonStreamKeepAliveSec: (() => {
+        const parsed = parseOptionalInteger(data.nonStreamKeepAliveSec);
+        return parsed !== null && parsed >= 0 ? parsed : null;
+      })(),
       enableAutoCompress: data.enableAutoCompress,
       autoCompressThresholdPercent,
       autoCompressThreshold: autoCompressThresholdTokens ?? undefined,

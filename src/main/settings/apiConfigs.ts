@@ -81,6 +81,10 @@ export const normalizeApiConfigInput = (value: unknown): ApiConfigInput => {
     typeof value.supportsStream === "boolean"
       ? value.supportsStream
       : undefined;
+  const nonStreamKeepAliveSec =
+    value.nonStreamKeepAliveSec === null
+      ? null
+      : (toIntegerOrNull(value.nonStreamKeepAliveSec) ?? undefined);
   const supportsVision = toBoolean(value.supportsVision, true);
   const visionBaseUrl = toText(value.visionBaseUrl).trim();
   const visionModel = toText(value.visionModel).trim();
@@ -95,6 +99,7 @@ export const normalizeApiConfigInput = (value: unknown): ApiConfigInput => {
       advancedModel,
       basicModel,
       supportsStream,
+      nonStreamKeepAliveSec,
       supportsVision,
       visionBaseUrl,
       visionBaseUrlMode: toText(value.visionBaseUrlMode, "auto"),
