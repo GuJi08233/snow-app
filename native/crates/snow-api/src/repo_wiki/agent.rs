@@ -270,30 +270,36 @@ pub(crate) async fn run_agent(
     let method = ctx.api_config.request_method.clone();
     let mut messages = vec![user_message(&method, &first_user)];
 
+    let supports_stream = crate::api::config::config_supports_stream(&ctx.api_config);
     let mut round = 0usize;
     loop {
         // 暂停时停在下一轮请求之前（进行中的请求照常完成）
         pause.wait_if_paused().await;
-        let outcome = match tokio::time::timeout(
-            ROUND_TIMEOUT,
-            dispatch_round(ctx, &tools, &system_prompts, &messages, executor),
-        )
-        .await
-        {
-            Ok(Ok((outcome, usage))) => {
+        let round_result = if supports_stream {
+            match tokio::time::timeout(
+                ROUND_TIMEOUT,
+                dispatch_round(ctx, &tools, &system_prompts, &messages, executor),
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => Err(Error::from_reason(format!(
+                    "Wiki model request timed out ({}s)",
+                    ROUND_TIMEOUT.as_secs()
+                ))),
+            }
+        } else {
+            // 非流式不做客户端超时截断，依赖保活 Ping 等待服务端返回或报错。
+            dispatch_round(ctx, &tools, &system_prompts, &messages, executor).await
+        };
+        let outcome = match round_result {
+            Ok((outcome, usage)) => {
                 ctx.usage.record(usage, "completed").await;
                 outcome
             }
-            Ok(Err(error)) => {
+            Err(error) => {
                 ctx.usage.record(ChatTokenUsage::default(), "error").await;
                 return Err(error);
-            }
-            Err(_) => {
-                ctx.usage.record(ChatTokenUsage::default(), "error").await;
-                return Err(Error::from_reason(format!(
-                    "Wiki model request timed out ({}s)",
-                    ROUND_TIMEOUT.as_secs()
-                )));
             }
         };
         match outcome {

@@ -407,6 +407,8 @@ pub async fn create_response_stream(
                     total_duration_ms: None,
                     is_streaming: None,
                     stream_token_count: None,
+                    thinking_token_count: None,
+                    thinking_duration_ms: None,
                 });
             }
             if failure_context_compaction {
@@ -516,6 +518,8 @@ pub async fn create_response_stream(
                 total_duration_ms: None,
                 is_streaming: None,
                 stream_token_count: None,
+                thinking_token_count: None,
+                thinking_duration_ms: None,
             })
         }
     }

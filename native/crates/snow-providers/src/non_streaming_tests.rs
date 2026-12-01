@@ -877,10 +877,48 @@ async fn chat_non_streaming_cancels_promptly_while_waiting_for_response() {
 
     server_handle.abort();
     assert_eq!(result.status, "cancelled");
+    assert!(!result.is_streaming);
     assert!(
         started.elapsed() < Duration::from_secs(2),
         "cancellation should return promptly, took {:?}",
         started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn chat_non_streaming_surfaces_unexpected_200_html_body_after_retries() {
+    let html_body = "<html><body>502 Bad Gateway from relay</body></html>".to_string();
+    let (base_url, captured) = spawn_mock_server("text/html", html_body).await;
+    let payload = json!({
+        "model": "test-model",
+        "messages": [{"role": "user", "content": "Hi"}],
+        "stream": false
+    });
+
+    let err = crate::chat::stream::collect_chat_completions_stream(
+        &direct_http_client(),
+        std::env::temp_dir()
+            .join("snow-non-streaming-test-missing-dir")
+            .join("nonexistent.db"),
+        &format!("{base_url}/v1/chat/completions"),
+        "sk-test",
+        &HashMap::new(),
+        payload,
+        &PluginToolGuard::empty(Protocol::Chat),
+        StreamSink::new(None),
+        &CancellationToken::new(),
+        &fast_retry_options(),
+        30,
+    )
+    .await
+    .err()
+    .expect("200 HTML body should fail after retries");
+
+    assert_eq!(captured.lock().expect("lock").len(), 3);
+    assert!(
+        err.reason.contains("502 Bad Gateway from relay"),
+        "error should include raw body preview, got: {}",
+        err.reason
     );
 }
 

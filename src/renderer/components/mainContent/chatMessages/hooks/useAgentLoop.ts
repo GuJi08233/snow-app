@@ -85,6 +85,7 @@ import {
   accumulateConversationRunStats,
   accumulateRunTokenUsage,
   recordCompletedIterationMetrics,
+  resolveResponseThinkingStats,
   createAwaitHookDecision,
   createIsRunCancelled,
   createStreamChunkHandler,
@@ -1405,6 +1406,7 @@ export const useAgentLoop = (params: UseAgentLoopParams) => {
                         response.thinking ||
                         currentMessage.thinking ||
                         undefined,
+                      ...resolveResponseThinkingStats(response, currentMessage),
                       timestamp: formatMessageTime(),
                       status: "incomplete" as const,
                       incompleteVariant: responseDisposition.variant,
@@ -1469,6 +1471,10 @@ export const useAgentLoop = (params: UseAgentLoopParams) => {
                             response.thinking ||
                             currentMessage.thinking ||
                             undefined,
+                          ...resolveResponseThinkingStats(
+                            response,
+                            currentMessage,
+                          ),
                           timestamp: formatMessageTime(),
                           status: "sent",
                           responseId: response.id || undefined,
@@ -1541,6 +1547,7 @@ export const useAgentLoop = (params: UseAgentLoopParams) => {
                 content: response.content || currentMessage.content || "",
                 thinking:
                   response.thinking || currentMessage.thinking || undefined,
+                ...resolveResponseThinkingStats(response, currentMessage),
                 timestamp: formatMessageTime(),
                 status: responseFailed ? "error" : "sent",
                 failureReason: responseFailed

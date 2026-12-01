@@ -22,8 +22,9 @@ use crate::api::retry::{
     StreamRecoveryDecision, StreamRecoveryOutcome, StreamTimeouts, EMPTY_RESPONSE_RETRY_ERROR,
 };
 use crate::api::oauth::plugin::response as plugin_response;
-use crate::api::request_proxy;
-use crate::api::sse::{read_non_streaming_body, read_sse_stream_until_terminal, SseStreamEnd};
+use crate::api::sse::{
+    body_too_large_error, read_non_streaming_body, read_sse_stream_until_terminal, SseStreamEnd,
+};
 use crate::storage::services::chat_conversations::ChatTokenUsage;
 
 pub(crate) struct InteractionsStreamResult {
@@ -41,6 +42,8 @@ pub(crate) struct InteractionsStreamResult {
     /// Wall-clock duration between the first and last thinking delta.
     pub thinking_duration_ms: i64,
     pub total_duration_ms: i64,
+    /// Actual streaming mode executed by this transport call.
+    pub is_streaming: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -56,12 +59,15 @@ pub(crate) async fn collect_interactions_stream(
     retry_options: &RetryOptions,
     stream_idle_timeout_sec: u64,
 ) -> Result<InteractionsStreamResult> {
-    let payload = request_proxy::transform_request("interactions", payload).await;
     tool_guard.validate(&payload)?;
-    let is_streaming = payload
-        .get("stream")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
+    let is_streaming = if endpoint.contains("alt=sse") {
+        true
+    } else {
+        payload
+            .get("stream")
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+    };
     let mut attempt: u32 = 0;
     let mut stream_token_count: usize = 0;
     let mut thinking_tracker = ThinkingStreamTracker::default();
@@ -125,6 +131,7 @@ pub(crate) async fn collect_interactions_stream(
                 thinking_token_count: thinking_tracker.token_count as i64,
                 thinking_duration_ms: thinking_tracker.duration_ms(),
                 total_duration_ms: stream_start.elapsed().as_millis() as i64,
+                is_streaming,
             });
         }
 
@@ -143,6 +150,7 @@ pub(crate) async fn collect_interactions_stream(
                     thinking_token_count: thinking_tracker.token_count as i64,
                     thinking_duration_ms: thinking_tracker.duration_ms(),
                     total_duration_ms: stream_start.elapsed().as_millis() as i64,
+                    is_streaming,
                 });
             }
 
@@ -174,6 +182,7 @@ pub(crate) async fn collect_interactions_stream(
                             thinking_token_count: thinking_tracker.token_count as i64,
                             thinking_duration_ms: thinking_tracker.duration_ms(),
                             total_duration_ms: stream_start.elapsed().as_millis() as i64,
+                            is_streaming,
                         });
                     }
                     result = send_future => {
@@ -213,6 +222,7 @@ pub(crate) async fn collect_interactions_stream(
                             thinking_token_count: thinking_tracker.token_count as i64,
                             thinking_duration_ms: thinking_tracker.duration_ms(),
                             total_duration_ms: stream_start.elapsed().as_millis() as i64,
+                            is_streaming,
                         });
                     }
                     result = send_future => {
@@ -464,10 +474,12 @@ pub(crate) async fn collect_interactions_stream(
             .await
         };
 
+        let mut is_unexpected_body = false;
         match stream_end {
             SseStreamEnd::ProviderTerminal => {
                 stream_finished = true;
             }
+            SseStreamEnd::BodyTooLarge(limit) => return Err(body_too_large_error(limit)),
             SseStreamEnd::ReadError(error) => {
                 end_cause = Some((StreamEndCause::ReadError, error.to_string()));
             }
@@ -475,6 +487,15 @@ pub(crate) async fn collect_interactions_stream(
                 end_cause = Some((
                     StreamEndCause::UnexpectedEof,
                     "Stream ended before an Interactions terminal event".to_string(),
+                ));
+            }
+            SseStreamEnd::UnexpectedBody(preview) => {
+                is_unexpected_body = true;
+                end_cause = Some((
+                    StreamEndCause::UnexpectedEof,
+                    format!(
+                        "Unexpected non-streaming Interactions body (no terminal payload): {preview}"
+                    ),
                 ));
             }
             SseStreamEnd::IdleTimeout => {
@@ -579,6 +600,11 @@ pub(crate) async fn collect_interactions_stream(
                 }
                 StreamRecoveryDecision::KeepUsablePartial
                 | StreamRecoveryDecision::SurfaceInterrupted => {
+                    if is_unexpected_body
+                        && matches!(decision, StreamRecoveryDecision::SurfaceInterrupted)
+                    {
+                        return Err(Error::from_reason(retry_error));
+                    }
                     response_status = String::from("incomplete");
                     interruption_reason = Some(cause.interruption_reason());
                     recovery_outcome = decision.recovery_outcome();
@@ -608,6 +634,7 @@ pub(crate) async fn collect_interactions_stream(
             thinking_token_count: thinking_tracker.token_count as i64,
             thinking_duration_ms: thinking_tracker.duration_ms(),
             total_duration_ms: stream_start.elapsed().as_millis() as i64,
+            is_streaming,
         });
     }
 }

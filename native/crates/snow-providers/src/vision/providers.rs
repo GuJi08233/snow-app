@@ -589,51 +589,60 @@ async fn send_vision_stream(
     }
 
     if !supports_stream {
-        let body_bytes = {
-            let read_future = response.bytes();
-            match cancel_token {
-                Some(token) => tokio::select! {
-                    biased;
-                    _ = token.cancelled() => {
-                        return Err(Error::from_reason("Vision textify aborted"));
-                    }
-                    result = read_future => result,
-                },
-                None => read_future.await,
-            }
-        }
-        .map_err(|error| Error::from_reason(format!("Failed to read vision API response: {error}")))?;
+        let body_bytes = crate::api::sse::read_bounded_response_bytes(
+            response,
+            crate::api::sse::MAX_NON_STREAM_BODY_BYTES,
+            cancel_token,
+            "Vision analysis cancelled",
+        )
+        .await?;
 
         let body = String::from_utf8_lossy(&body_bytes);
         let trimmed = body.trim();
         if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+            let response_obj = parsed.get("response").filter(|v| v.is_object());
             let error_obj = parsed
                 .get("error")
                 .filter(|v| !v.is_null())
                 .or_else(|| {
-                    parsed
-                        .get("response")
+                    response_obj
                         .and_then(|r| r.get("error"))
                         .filter(|v| !v.is_null())
                 })
                 .or_else(|| {
-                    parsed
-                        .as_array()
-                        .and_then(|items| {
-                            items.iter().find_map(|item| {
-                                item.get("error").filter(|v| !v.is_null()).or_else(|| {
-                                    item.get("response")
-                                        .and_then(|r| r.get("error"))
-                                        .filter(|v| !v.is_null())
-                                })
+                    parsed.as_array().and_then(|items| {
+                        items.iter().find_map(|item| {
+                            item.get("error").filter(|v| !v.is_null()).or_else(|| {
+                                item.get("response")
+                                    .and_then(|r| r.get("error"))
+                                    .filter(|v| !v.is_null())
                             })
                         })
+                    })
                 });
-            if let Some(error) = error_obj {
-                let message = error
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .or_else(|| error.as_str())
+            let event_type = parsed
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let status = response_obj
+                .and_then(|r| r.get("status"))
+                .or_else(|| parsed.get("status"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if error_obj.is_some()
+                || matches!(event_type, "error" | "response.failed")
+                || status == "failed"
+            {
+                let message = error_obj
+                    .and_then(|error| {
+                        error
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .or_else(|| error.as_str())
+                            .or_else(|| error.get("type").and_then(Value::as_str))
+                    })
+                    .or_else(|| parsed.get("message").and_then(Value::as_str))
+                    .filter(|msg| !msg.trim().is_empty())
                     .unwrap_or("Vision API returned an error");
                 return Err(Error::from_reason(format!(
                     "Vision {protocol} API error: {message}"
@@ -675,6 +684,9 @@ async fn send_vision_stream(
             }
             finished
         });
+        if !finished && text.trim().is_empty() {
+            return Err(crate::api::retry::non_sse_response_error(&body));
+        }
         return Ok(VisionStreamOutcome {
             text,
             truncated,

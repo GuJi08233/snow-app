@@ -366,7 +366,7 @@ export const useChatSessionScope = (
     streamTokenCount: session?.streamTokenCount ?? 0,
     streamElapsedMs: session?.streamElapsedMs ?? 0,
     streamTtftMs: session?.streamTtftMs ?? 0,
-    streamIsNonStreaming: session?.streamIsNonStreaming ?? false,
+    streamIsNonStreaming: session?.streamIsNonStreaming ?? null,
     streamLastResponseMs: session?.streamLastResponseMs ?? 0,
     runTtftMs: session?.runTtftMs ?? 0,
     streamStartedAt: session?.streamStartedAt ?? 0,

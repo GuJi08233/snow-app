@@ -129,6 +129,7 @@ import {
   accumulateConversationRunStats,
   accumulateRunTokenUsage,
   recordCompletedIterationMetrics,
+  resolveResponseThinkingStats,
   bindPersistedAssistantRecordId,
   createStreamChunkHandler,
   createStreamIdHandler,
@@ -747,6 +748,10 @@ const createSubAgentRunLoop = (deps: SubAgentRunLoopDeps): SubAgentRunLoop => {
                         subResponse.thinking ||
                         currentMessage.thinking ||
                         undefined,
+                      ...resolveResponseThinkingStats(
+                        subResponse,
+                        currentMessage,
+                      ),
                       timestamp: formatMessageTime(),
                       status: "sent",
                       responseId: subResponse.id || undefined,
@@ -789,6 +794,11 @@ const createSubAgentRunLoop = (deps: SubAgentRunLoopDeps): SubAgentRunLoop => {
                     subResponse.content ||
                     currentMessage.content ||
                     "Sub-agent completed with no output.",
+                  thinking:
+                    subResponse.thinking ||
+                    currentMessage.thinking ||
+                    undefined,
+                  ...resolveResponseThinkingStats(subResponse, currentMessage),
                   status: "sent" as const,
                   responseId: subResponse.id || undefined,
                   model: subResponse.model || undefined,
@@ -810,6 +820,7 @@ const createSubAgentRunLoop = (deps: SubAgentRunLoopDeps): SubAgentRunLoop => {
                 ...currentMessage,
                 content: subResponse.content || "",
                 thinking: subResponse.thinking || undefined,
+                ...resolveResponseThinkingStats(subResponse, currentMessage),
                 toolCalls: subToolCalls.map((tc) => ({
                   ...tc,
                   status: "pending" as const,

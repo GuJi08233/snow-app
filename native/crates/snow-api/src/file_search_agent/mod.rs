@@ -14,7 +14,7 @@ pub(crate) use crate::api::anthropic::payload::{
 };
 pub(crate) use crate::api::chat::payload::build_chat_reasoning_effort;
 pub(crate) use crate::api::config::{
-    config_json_non_stream_keep_alive_sec, config_json_supports_stream, effective_max_tokens,
+    config_json_non_stream_keep_alive_sec, config_supports_stream, effective_max_tokens,
     get_active_api_request_context, normalize_base_url, resolve_basic_model,
     resolve_sdk_api_base_url,
 };

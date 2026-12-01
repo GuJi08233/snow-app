@@ -52,7 +52,7 @@ When the main model does not support vision, turn off the **Supports vision** sw
 
 ### Optional Configuration
 
-- **Supports streaming (`supportsStream`)**: enabled by default for incremental SSE / WebSocket streaming; disable to use non-streaming single-response JSON requests for conversations and auxiliary LLM requests under this profile (Responses WebSocket mode is skipped when disabled), waiting without client-side timeout cutoff and using keep-alive ping (`nonStreamKeepAliveSec`, default `90`s) to maintain long connections;
+- **Supports streaming (`supportsStream`)**: enabled by default for incremental SSE / WebSocket streaming; disable to use non-streaming single-response JSON requests for conversations and auxiliary LLM requests under this profile (Responses WebSocket mode is skipped when disabled), waiting without client-side timeout cutoff (except speculative reply prediction's 30s bound and OAuth plugin custom `fetch` hooks' 600s bound) and using keep-alive ping (`nonStreamKeepAliveSec`, default `90`s) to maintain long connections. Note: ChatGPT Codex OAuth enforces streaming server-side so this toggle stays enabled; Anthropic rejects non-streaming requests with large `max_tokens` (typically > ~21k, including Claude OAuth's 128k default);
 - **System prompt**: choose from saved system prompts, or inherit the global profile setting;
 - **Custom header scheme**: choose a scheme defined in `custom-headers.json`, with the option to "inherit global" or "use none";
 - **Auto-compress**: when `enableAutoCompress` is on, history messages are automatically compressed when context usage reaches the threshold `autoCompressThreshold` (percentage);

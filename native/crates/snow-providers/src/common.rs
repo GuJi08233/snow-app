@@ -128,16 +128,17 @@ impl ThinkingStreamTracker {
         if self.first_elapsed_ms == 0 {
             0
         } else {
-            self.last_elapsed_ms - self.first_elapsed_ms
+            (self.last_elapsed_ms - self.first_elapsed_ms).max(0)
         }
     }
 
     fn record(&mut self, delta: &str, elapsed_ms: i64) {
         self.token_count += crate::api::token_counter::count_tokens(delta);
+        let clamped_elapsed = elapsed_ms.max(1);
         if self.first_elapsed_ms == 0 {
-            self.first_elapsed_ms = elapsed_ms.max(1);
+            self.first_elapsed_ms = clamped_elapsed;
         }
-        self.last_elapsed_ms = elapsed_ms;
+        self.last_elapsed_ms = clamped_elapsed;
     }
 }
 
@@ -288,6 +289,17 @@ pub(crate) fn estimate_response_output_tokens(
         total += crate::api::token_counter::count_tokens(trimmed_tools);
     }
     total as i64
+}
+
+/// 解析本次响应的权威思考 token 数（优先使用流式/非流式跟踪值，缺失时按思考文本估算）。
+pub(crate) fn resolve_thinking_token_count(tracked: i64, thinking: &str) -> i64 {
+    if tracked > 0 {
+        tracked
+    } else if !thinking.is_empty() {
+        crate::api::token_counter::count_tokens(thinking) as i64
+    } else {
+        0
+    }
 }
 
 /// Emit a probe-only chunk that carries just the updated token count.
@@ -532,3 +544,17 @@ pub(crate) fn inject_custom_headers(
 pub use snow_text::text::{
     contains_session_id_placeholder, expand_custom_header_session_id,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::ThinkingStreamTracker;
+
+    #[test]
+    fn thinking_tracker_duration_never_underflows_on_zero_elapsed_ms() {
+        let mut tracker = ThinkingStreamTracker::default();
+        tracker.record("quick thought", 0);
+        assert_eq!(tracker.duration_ms(), 0);
+        tracker.record("more", 50);
+        assert_eq!(tracker.duration_ms(), 49);
+    }
+}

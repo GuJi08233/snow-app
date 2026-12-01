@@ -212,7 +212,7 @@ export const resetRunStreamMetrics = (
   ctx.updateSessionField(sessionKey, "streamTokenCount", 0);
   ctx.updateSessionField(sessionKey, "streamElapsedMs", 0);
   ctx.updateSessionField(sessionKey, "streamTtftMs", 0);
-  ctx.updateSessionField(sessionKey, "streamIsNonStreaming", false);
+  ctx.updateSessionField(sessionKey, "streamIsNonStreaming", null);
   ctx.updateSessionField(sessionKey, "streamLastResponseMs", 0);
   ctx.updateSessionField(sessionKey, "runTtftMs", 0);
   ctx.updateSessionField(sessionKey, "runTtftSumMs", 0);
@@ -334,6 +334,31 @@ export const recordCompletedIterationMetrics = (
       }
     }
   }
+};
+
+/**
+ * 合并响应权威思考统计（`thinkingTokenCount` / `thinkingDurationMs`），
+ * 防止非流式下 `on_chunk` 与 invoke resolve 竞态导致实时 `ThinkingBlock` 丢失思考 token 数。
+ */
+export const resolveResponseThinkingStats = (
+  response: Pick<
+    ResponsesApiResult,
+    "thinkingTokenCount" | "thinkingDurationMs"
+  >,
+  current?: { thinkingTokenCount?: number; thinkingDurationMs?: number },
+): { thinkingTokenCount?: number; thinkingDurationMs?: number } => {
+  const tokenCount =
+    (response.thinkingTokenCount ?? 0) > 0
+      ? response.thinkingTokenCount!
+      : current?.thinkingTokenCount;
+  const durationMs =
+    (response.thinkingDurationMs ?? 0) > 0
+      ? response.thinkingDurationMs!
+      : current?.thinkingDurationMs;
+  return {
+    ...(tokenCount && tokenCount > 0 ? { thinkingTokenCount: tokenCount } : {}),
+    ...(durationMs && durationMs > 0 ? { thinkingDurationMs: durationMs } : {}),
+  };
 };
 
 /** Accumulate a single-request usage into the run-level totals. Each

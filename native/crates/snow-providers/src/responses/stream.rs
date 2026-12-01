@@ -27,8 +27,9 @@ use crate::api::retry::{
     EMPTY_RESPONSE_RETRY_ERROR,
 };
 use crate::api::oauth::plugin::response as plugin_response;
-use crate::api::request_proxy;
-use crate::api::sse::{read_non_streaming_body, read_sse_stream_until_terminal, SseStreamEnd};
+use crate::api::sse::{
+    body_too_large_error, read_non_streaming_body, read_sse_stream_until_terminal, SseStreamEnd,
+};
 use crate::storage::services::chat_conversations::ChatTokenUsage;
 
 use super::event::{
@@ -66,6 +67,8 @@ pub(crate) struct StreamingResponseResult {
     /// Wall-clock duration between the first and last thinking delta.
     pub thinking_duration_ms: i64,
     pub total_duration_ms: i64,
+    /// Actual streaming mode executed by this transport call.
+    pub is_streaming: bool,
 }
 
 pub(super) struct ResponsesAttemptState {
@@ -452,6 +455,7 @@ pub(super) fn cancelled_stream_result(
         thinking_token_count: thinking_tracker.token_count as i64,
         thinking_duration_ms: thinking_tracker.duration_ms(),
         total_duration_ms: stream_start.elapsed().as_millis() as i64,
+        is_streaming: true,
     }
 }
 
@@ -463,6 +467,7 @@ pub(super) fn finalize_attempt_result(
     recovery_outcome: Option<StreamRecoveryOutcome>,
     thinking_tracker: &ThinkingStreamTracker,
     stream_start: std::time::Instant,
+    is_streaming: bool,
 ) -> StreamingResponseResult {
     // If no structured reasoning item arrived, preserve streamed reasoning text
     // in the existing minimal round-trip shape.
@@ -507,6 +512,7 @@ pub(super) fn finalize_attempt_result(
         thinking_token_count: thinking_tracker.token_count as i64,
         thinking_duration_ms: thinking_tracker.duration_ms(),
         total_duration_ms: stream_start.elapsed().as_millis() as i64,
+        is_streaming,
     }
 }
 
@@ -524,7 +530,6 @@ pub(crate) async fn collect_streaming_response(
     retry_options: &RetryOptions,
     stream_idle_timeout_sec: u64,
 ) -> Result<StreamingResponseResult> {
-    let payload = request_proxy::transform_request("responses", payload).await;
     tool_guard.validate(&payload)?;
     let is_streaming = payload
         .get("stream")
@@ -875,17 +880,33 @@ pub(crate) async fn collect_streaming_response(
             );
         }
 
-        let (cause, retry_error) = match stream_end {
-            SseStreamEnd::ReadError(error) => (StreamEndCause::ReadError, error.to_string()),
+        if let SseStreamEnd::BodyTooLarge(limit) = stream_end {
+            return Err(body_too_large_error(limit));
+        }
+
+        let (cause, retry_error, is_unexpected_body) = match stream_end {
+            SseStreamEnd::ReadError(error) => {
+                (StreamEndCause::ReadError, error.to_string(), false)
+            }
             SseStreamEnd::UnexpectedEof => (
                 StreamEndCause::UnexpectedEof,
                 "Stream ended before a Responses terminal event".to_string(),
+                false,
             ),
-            SseStreamEnd::IdleTimeout => {
-                (StreamEndCause::IdleTimeout, timeouts.read_timeout_reason())
-            }
-            SseStreamEnd::ProviderTerminal | SseStreamEnd::Cancelled => {
-                unreachable!("terminal and cancellation are handled before transport recovery")
+            SseStreamEnd::UnexpectedBody(preview) => (
+                StreamEndCause::UnexpectedEof,
+                format!("Unexpected non-streaming Responses body (no terminal payload): {preview}"),
+                true,
+            ),
+            SseStreamEnd::IdleTimeout => (
+                StreamEndCause::IdleTimeout,
+                timeouts.read_timeout_reason(),
+                false,
+            ),
+            SseStreamEnd::ProviderTerminal
+            | SseStreamEnd::Cancelled
+            | SseStreamEnd::BodyTooLarge(_) => {
+                unreachable!("terminal, cancellation and body-size errors are handled before transport recovery")
             }
         };
         let progress = attempt_state.progress(cancel_token.is_cancelled());
@@ -962,6 +983,11 @@ pub(crate) async fn collect_streaming_response(
             }
             StreamRecoveryDecision::KeepUsablePartial
             | StreamRecoveryDecision::SurfaceInterrupted => {
+                if is_unexpected_body
+                    && matches!(decision, StreamRecoveryDecision::SurfaceInterrupted)
+                {
+                    return Err(Error::from_reason(retry_error));
+                }
                 let (transport_reason, transport_outcome) =
                     finalize_transport_interruption(&mut attempt_state, decision, cause);
                 break 'attempt_loop (attempt_state, transport_reason, transport_outcome);
@@ -975,5 +1001,6 @@ pub(crate) async fn collect_streaming_response(
         recovery_outcome,
         &thinking_tracker,
         stream_start,
+        is_streaming,
     ))
 }

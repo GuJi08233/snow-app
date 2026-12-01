@@ -758,9 +758,23 @@ fn process_compatibility_event(
         }
     }
 
-    process_steps_array(event, step_text, content_chunks, thinking_chunks, tool_calls);
+    process_steps_array(
+        event,
+        step_text,
+        content_chunks,
+        thinking_chunks,
+        tool_calls,
+        tool_args_delta,
+    );
     if event.get("interaction").is_some() {
-        process_steps_array(interaction, step_text, content_chunks, thinking_chunks, tool_calls);
+        process_steps_array(
+            interaction,
+            step_text,
+            content_chunks,
+            thinking_chunks,
+            tool_calls,
+            tool_args_delta,
+        );
     }
     process_complete_calls(event, tool_calls);
 }
@@ -782,6 +796,7 @@ fn process_steps_array(
     content_chunks: &mut Vec<String>,
     thinking_chunks: &mut Vec<String>,
     tool_calls: &mut InteractionsToolCallState,
+    tool_args_delta: &mut String,
 ) {
     let (is_outputs, steps) = if let Some(steps) = value.get("steps").and_then(Value::as_array) {
         (false, steps)
@@ -798,6 +813,13 @@ fn process_steps_array(
         let step_id = step_id_from(index, step);
         process_step_content(step, &step_id, step_text, content_chunks, thinking_chunks);
         if is_function_call(step) {
+            if let Some(args) = step.get("arguments").or_else(|| step.get("args")) {
+                if let Some(raw) = args.as_str() {
+                    tool_args_delta.push_str(raw);
+                } else if let Ok(serialized) = serde_json::to_string(args) {
+                    tool_args_delta.push_str(&serialized);
+                }
+            }
             let index = step
                 .get("index")
                 .and_then(Value::as_u64)
@@ -1287,6 +1309,7 @@ mod tests {
         assert_eq!(thinking.join(""), "Step 1");
         assert_eq!(content.join(""), "Answer text");
         assert_eq!(tool_calls.finalized_tool_calls().len(), 1);
+        assert!(tool_args.contains("\"path\":\"x.ts\""));
         assert_eq!(usage.input_tokens, 30);
         assert_eq!(usage.output_tokens, 12);
     }

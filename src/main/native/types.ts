@@ -2043,6 +2043,10 @@ export type ResponsesApiResult = {
   isStreaming?: boolean | null;
   /** 本次响应的输出 token 估算值（优先为 provider 返回的 outputTokens）。 */
   streamTokenCount?: number | null;
+  /** 本次响应的思考 token 数（避免非流式下异步 on_chunk 丢失导致实时 UI 漏显）。 */
+  thinkingTokenCount?: number | null;
+  /** 本次响应的思考阶段耗时（毫秒）。 */
+  thinkingDurationMs?: number | null;
 };
 
 export type ManualToolExchangeRequest = {

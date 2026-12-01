@@ -2681,6 +2681,11 @@ export const zhCN = {
   "settings.apiSupportsStream": "支持流式",
   "settings.apiSupportsStreamHint":
     "开启后 LLM 请求使用流式传输（SSE / WebSocket）实时输出；关闭后改为非流式单次 JSON 请求返回完整结果。",
+  "settings.apiSupportsStreamCodexLocked":
+    "ChatGPT Codex OAuth 服务端强制要求流式传输，该档案不可切换为非流式。",
+  "settings.apiSupportsStreamAnthropicMaxTokensWarning":
+    "Anthropic 接口在 max_tokens 较大（通常超过约 21k，包括 Claude OAuth 默认 128k）时会拒绝非流式请求；建议调低 max_tokens 或保持开启流式。",
+  "settings.apiNonStreamingBadge": "非流式",
   "settings.apiSupportsVision": "支持视觉",
   "settings.apiVisionBaseUrl": "视觉 Base URL",
   "settings.apiVisionApiKey": "视觉 API Key",

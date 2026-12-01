@@ -35,7 +35,7 @@ pub(crate) async fn run_chat_round(
     let mut chat_messages = vec![json!({"role": "system", "content": system_content})];
     chat_messages.extend(messages.iter().cloned());
 
-    let supports_stream = config_json_supports_stream(&api_config.config_json);
+    let supports_stream = config_supports_stream(api_config);
     let mut payload = json!({
         "model": model,
         "messages": chat_messages,
@@ -313,7 +313,7 @@ pub(crate) async fn run_responses_round(
     let mut input = Vec::new();
     input.extend(messages.iter().cloned());
 
-    let supports_stream = config_json_supports_stream(&api_config.config_json);
+    let supports_stream = config_supports_stream(api_config);
     let mut payload = json!({
         "model": model,
         "input": input,
@@ -491,11 +491,15 @@ fn merge_responses_stream_event(
     output_text: &mut String,
     completed_response: &mut Option<Value>,
 ) {
-    // 完整响应形态：顶层直接提供 output / output_text。
-    if let Some(output) = event.get("output").and_then(Value::as_array) {
+    // 完整响应形态：顶层（或 `response` 包裹层）直接提供 output / output_text。
+    let target = event
+        .get("response")
+        .filter(|value| value.is_object())
+        .unwrap_or(event);
+    if let Some(output) = target.get("output").and_then(Value::as_array) {
         *output_items = output.clone();
     }
-    if let Some(text) = event.get("output_text").and_then(Value::as_str) {
+    if let Some(text) = target.get("output_text").and_then(Value::as_str) {
         *output_text = text.to_string();
     }
     let event_type = event
@@ -552,7 +556,7 @@ pub(crate) async fn run_anthropic_round(
     let override_model = model;
     let model = strip_one_m_context_marker(model);
 
-    let supports_stream = config_json_supports_stream(&api_config.config_json);
+    let supports_stream = config_supports_stream(api_config);
     let mut payload = json!({
         "model": model,
         "stream": supports_stream,
@@ -863,7 +867,7 @@ pub(crate) async fn run_gemini_round(
         } else if endpoint.contains(":generateContent") {
             false
         } else {
-            config_json_supports_stream(&api_config.config_json)
+            config_supports_stream(api_config)
         };
     let client = crate::api::http_client::build_proxied_client_for_stream_mode(
         is_streaming,
@@ -1093,5 +1097,25 @@ mod tests {
             extract_provider_event_error("Chat", &json!({"choices": [{"message": {"content": "ok"}}]})),
             None
         );
+    }
+
+    #[test]
+    fn responses_merge_unwraps_response_envelope_without_event_type() {
+        let mut items = Vec::new();
+        let mut text = String::new();
+        let mut completed = None;
+        merge_responses_stream_event(
+            &json!({
+                "response": {
+                    "output": [{"type": "message", "content": [{"type": "output_text", "text": "Wrapped"}]}],
+                    "output_text": "Wrapped"
+                }
+            }),
+            &mut items,
+            &mut text,
+            &mut completed,
+        );
+        assert_eq!(items.len(), 1);
+        assert_eq!(text, "Wrapped");
     }
 }

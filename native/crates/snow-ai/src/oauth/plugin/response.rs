@@ -615,12 +615,37 @@ async fn next_chunk(mut state: HookState) -> Option<(reqwest::Result<Vec<u8>>, H
                 state.buffer.extend_from_slice(&bytes);
                 match state.mode {
                     Mode::Sse => state.drain_events().await,
-                    Mode::Whole => {}
+                    Mode::Whole => {
+                        if !state.bypass && state.buffer.len() > MAX_BUFFERED_BYTES {
+                            state.bypass = true;
+                            state.flush_buffer();
+                            log_hook_warning(
+                                &state.hook.provider,
+                                state.protocol,
+                                "OAuth plugin response body exceeded the rewrite buffer limit; passing it through".to_string(),
+                            )
+                            .await;
+                        } else if state.bypass {
+                            state.flush_buffer();
+                        }
+                    }
                     Mode::Undecided => {
-                        if find_sse_separator(&state.buffer).is_some() {
+                        let first_non_ws = state
+                            .buffer
+                            .iter()
+                            .copied()
+                            .find(|byte| !byte.is_ascii_whitespace());
+                        if matches!(first_non_ws, Some(b'{' | b'[')) {
+                            // Pretty-printed JSON may contain blank lines (`\n\n`);
+                            // keep buffering as a whole body instead of splitting as SSE.
+                            state.mode = Mode::Whole;
+                        } else if find_sse_separator(&state.buffer).is_some() {
                             state.mode = Mode::Sse;
                             state.drain_events().await;
-                        } else if state.buffer.len() > MAX_BUFFERED_BYTES {
+                        }
+                        if matches!(state.mode, Mode::Undecided | Mode::Whole)
+                            && state.buffer.len() > MAX_BUFFERED_BYTES
+                        {
                             state.bypass = true;
                             state.mode = Mode::Whole;
                             state.flush_buffer();
@@ -682,6 +707,20 @@ pub fn wrap_stream(
     let Some(hook) = hook else {
         return inner;
     };
+    let initial_mode = headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .map(|(_, value)| {
+            let lower = value.to_ascii_lowercase();
+            if lower.contains("text/event-stream") {
+                Mode::Sse
+            } else if lower.contains("json") {
+                Mode::Whole
+            } else {
+                Mode::Undecided
+            }
+        })
+        .unwrap_or(Mode::Undecided);
     let state = HookState {
         inner,
         hook,
@@ -693,7 +732,7 @@ pub fn wrap_stream(
         pending: VecDeque::new(),
         pending_error: None,
         finished: false,
-        mode: Mode::Undecided,
+        mode: initial_mode,
         bypass: false,
         force_sse: false,
     };

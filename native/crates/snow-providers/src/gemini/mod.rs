@@ -202,13 +202,14 @@ async fn create_gemini_response_async(
         &mut custom_headers,
     )
     .await?;
+    let payload = crate::api::request_proxy::transform_request("gemini", payload).await;
+    tool_guard.validate(&payload)?;
     let retry_options = RetryOptions::from_config(
         api_config.max_retries,
         api_config.retry_base_delay_ms,
         api_config.partial_retry_max_chars,
     );
-    let supports_stream =
-        crate::api::config::config_json_supports_stream(&api_config.config_json);
+    let supports_stream = crate::api::config::config_supports_stream(&api_config);
     let effective_is_streaming =
         if endpoint.contains(":streamGenerateContent") || endpoint.contains("alt=sse") {
             true
@@ -415,14 +416,6 @@ async fn create_gemini_response_async(
         crate::storage::services::chat_conversations::StoredChatExchange::default()
     };
 
-    let actual_is_streaming =
-        if endpoint.contains(":streamGenerateContent") || endpoint.contains("alt=sse") {
-            true
-        } else if endpoint.contains(":generateContent") {
-            false
-        } else {
-            supports_stream
-        };
     let stream_token_count = if streamed_response.token_usage.output_tokens > 0 {
         streamed_response.token_usage.output_tokens
     } else {
@@ -432,6 +425,10 @@ async fn create_gemini_response_async(
             &streamed_response.tool_calls_json,
         )
     };
+    let thinking_token_count = crate::api::common::resolve_thinking_token_count(
+        streamed_response.thinking_token_count,
+        &streamed_response.thinking,
+    );
     Ok(ResponsesApiResult {
         id: streamed_response.id,
         conversation_id: prepared_request.conversation_id,
@@ -456,7 +453,9 @@ async fn create_gemini_response_async(
         persisted_user_message_ids: persisted_exchange.user_message_ids,
         persisted_assistant_message_id: persisted_exchange.assistant_message_id,
         total_duration_ms: Some(streamed_response.total_duration_ms),
-        is_streaming: Some(actual_is_streaming),
+        is_streaming: Some(streamed_response.is_streaming),
         stream_token_count: Some(stream_token_count),
+        thinking_token_count: Some(thinking_token_count),
+        thinking_duration_ms: Some(streamed_response.thinking_duration_ms),
     })
 }

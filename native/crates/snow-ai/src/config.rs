@@ -87,6 +87,19 @@ pub fn config_json_supports_stream(config_json: &str) -> bool {
         .unwrap_or(true)
 }
 
+/// 结合渠道硬约束解析档案实际是否启用流式传输：
+/// ChatGPT Codex OAuth 后端强制要求 `stream: true`（关闭流式会直接 400），始终返回 `true`。
+pub fn config_supports_stream(api_config: &ApiConfigRecord) -> bool {
+    if crate::oauth::provider::is_codex_oauth_profile(
+        &api_config.config_json,
+        &api_config.base_url,
+        &api_config.source,
+    ) {
+        return true;
+    }
+    config_json_supports_stream(&api_config.config_json)
+}
+
 /// 读取非流式保活 Ping 间隔（秒，`snowcfg.nonStreamKeepAliveSec`）：
 /// - 未配置 / `null` / 非法值：默认 90 秒；
 /// - `0`：`None`（关闭 HTTP/2 PING 保活）；
@@ -354,8 +367,68 @@ fn normalize_pathname(pathname: &str) -> String {
 mod tests {
     use super::{
         config_json_non_stream_keep_alive_sec, config_json_supports_stream,
-        resolve_sdk_api_base_url,
+        config_supports_stream, resolve_sdk_api_base_url,
     };
+    use snow_storage_core::models::ApiConfigRecord;
+
+    fn sample_record(base_url: &str, source: &str, config_json: &str) -> ApiConfigRecord {
+        ApiConfigRecord {
+            id: "1".into(),
+            profile_name: "p".into(),
+            display_name: "p".into(),
+            is_active: true,
+            base_url: base_url.into(),
+            base_url_mode: "auto".into(),
+            api_key: String::new(),
+            request_method: "responses".into(),
+            advanced_model: "gpt-6-luna".into(),
+            basic_model: "gpt-6-luna".into(),
+            supports_vision: true,
+            vision_base_url: String::new(),
+            vision_base_url_mode: "auto".into(),
+            vision_api_key: String::new(),
+            vision_request_method: "responses".into(),
+            vision_model: String::new(),
+            max_context_tokens: None,
+            max_tokens: None,
+            stream_idle_timeout_sec: None,
+            enable_auto_compress: true,
+            auto_compress_threshold: None,
+            max_retries: None,
+            retry_base_delay_ms: None,
+            partial_retry_max_chars: None,
+            system_prompt_ids_json: String::new(),
+            custom_header_scheme_id: String::new(),
+            config_json: config_json.into(),
+            source: source.into(),
+            sort_order: 0,
+            updated_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn codex_oauth_profile_always_forces_streaming() {
+        let by_source = sample_record(
+            "https://example.com/v1",
+            "oauth-codex",
+            r#"{"snowcfg":{"supportsStream":false}}"#,
+        );
+        assert!(config_supports_stream(&by_source));
+
+        let by_url = sample_record(
+            "https://chatgpt.com/backend-api/codex",
+            "manual",
+            r#"{"snowcfg":{"supportsStream":false}}"#,
+        );
+        assert!(config_supports_stream(&by_url));
+
+        let regular = sample_record(
+            "https://api.openai.com/v1",
+            "manual",
+            r#"{"snowcfg":{"supportsStream":false}}"#,
+        );
+        assert!(!config_supports_stream(&regular));
+    }
 
     #[test]
     fn supports_stream_defaults_true_and_respects_explicit_bool() {

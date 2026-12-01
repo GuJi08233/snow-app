@@ -94,6 +94,46 @@ export const extractSupportsStreamFromConfigJson = (
   configJson: string,
 ): boolean => readSnowcfg(configJson).supportsStream !== false;
 
+/** 判断是否为 ChatGPT Codex OAuth 档案（上游后端强制要求 stream: true）。 */
+export const isCodexOAuthProfile = (
+  configJson: string,
+  baseUrl?: string,
+  source?: string,
+): boolean => {
+  if (source?.trim().toLowerCase() === "oauth-codex") {
+    return true;
+  }
+  const parsed = parseConfigJson(configJson);
+  const oauth = isRecord(parsed.oauth)
+    ? parsed.oauth
+    : isRecord(parsed.codexOAuth)
+      ? parsed.codexOAuth
+      : null;
+  if (oauth) {
+    const provider =
+      typeof oauth.provider === "string"
+        ? oauth.provider.trim().toLowerCase()
+        : "";
+    if (!provider || provider === "codex") {
+      return true;
+    }
+  }
+  return (
+    baseUrl?.trim().toLowerCase().includes("chatgpt.com/backend-api/codex") ??
+    false
+  );
+};
+
+/** 结合渠道硬约束计算档案实际是否启用流式传输（与 Rust `config_supports_stream` 对齐）。 */
+export const extractEffectiveSupportsStream = (config: {
+  configJson: string;
+  baseUrl?: string;
+  source?: string;
+}): boolean =>
+  isCodexOAuthProfile(config.configJson, config.baseUrl, config.source)
+    ? true
+    : extractSupportsStreamFromConfigJson(config.configJson);
+
 /** 读取非流式保活 Ping 间隔（秒，snowcfg.nonStreamKeepAliveSec；留空默认 90，0 表示关闭） */
 export const extractNonStreamKeepAliveSecFromConfigJson = (
   configJson: string,
@@ -529,7 +569,9 @@ export function toApiConfigPayload(
       requestMethod,
       advancedModel,
       basicModel,
-      supportsStream: data.supportsStream,
+      supportsStream:
+        isCodexOAuthProfile(data.configJson, baseUrl, source) ||
+        data.supportsStream,
       supportsVision: data.supportsVision,
       maxContextTokens:
         parseOptionalInteger(data.maxContextTokens) ?? undefined,

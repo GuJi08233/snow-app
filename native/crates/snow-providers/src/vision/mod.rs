@@ -317,8 +317,7 @@ impl VisionApiConfig {
             api_config.retry_base_delay_ms,
             api_config.partial_retry_max_chars,
         );
-        let supports_stream =
-            crate::api::config::config_json_supports_stream(&api_config.config_json);
+        let supports_stream = crate::api::config::config_supports_stream(api_config);
         let timeout_sec =
             crate::api::retry::resolve_stream_idle_timeout_sec(api_config.stream_idle_timeout_sec)
                 .max(VISION_STREAM_IDLE_TIMEOUT_SEC);

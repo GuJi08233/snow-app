@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 
 use crate::api::common::inject_custom_headers;
 use crate::api::config::{
-    config_json_supports_stream, effective_max_tokens, normalize_base_url, resolve_advanced_model,
+    config_supports_stream, effective_max_tokens, normalize_base_url, resolve_advanced_model,
     resolve_sdk_api_base_url,
 };
 use crate::api::conversation::parse_chat_message_content;
@@ -345,7 +345,7 @@ pub(crate) fn build_responses_payload(
         return Err(Error::from_reason("Chat message content is required"));
     }
 
-    let supports_stream = config_json_supports_stream(&api_config.config_json);
+    let supports_stream = config_supports_stream(api_config);
     let mut payload = json!({
         "model": model,
         "input": input,

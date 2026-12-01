@@ -207,6 +207,14 @@ pub async fn transform_request(provider: &'static str, payload: Value) -> Value 
     }
 }
 
+fn buffer_starts_with_json(buffer: &[u8]) -> Option<bool> {
+    buffer
+        .iter()
+        .copied()
+        .find(|byte| !byte.is_ascii_whitespace())
+        .map(|byte| byte == b'{' || byte == b'[')
+}
+
 struct ResponseHookState<S> {
     inner: S,
     session: Arc<ProxySession>,
@@ -215,13 +223,23 @@ struct ResponseHookState<S> {
     buffer: Vec<u8>,
     pending: VecDeque<Vec<u8>>,
     finished: bool,
+    /// `Some(true)` 当响应体以 `{` 或 `[` 开头（非 SSE JSON，含带空行的格式化 JSON），
+    /// 整段缓冲到 EOF 后再作为单次事件处理，避免 `\n\n` 把 JSON 切成残缺碎片。
+    is_json_body: Option<bool>,
 }
 
 impl<S> ResponseHookState<S> {
-    /// 处理一个完整 SSE 事件块：脚本返回字符串则替换、返回 null 则丢弃、缺省则原样放行。
-    async fn process_event(&mut self, event: String) {
+    /// 处理一个完整 SSE 事件块或整段非 SSE JSON：脚本返回字符串则替换、返回 null 则丢弃、缺省则原样放行。
+    async fn process_event(&mut self, event: String, append_sse_separator: bool) {
+        let emit = |text: &str| {
+            if append_sse_separator {
+                framed(text)
+            } else {
+                text.as_bytes().to_vec()
+            }
+        };
         if event.trim().is_empty() {
-            self.pending.push_back(framed(&event));
+            self.pending.push_back(emit(&event));
             return;
         }
         let message = json!({
@@ -240,21 +258,27 @@ impl<S> ResponseHookState<S> {
         else {
             // 失败或取消：本事件原样放行，并停用本流后续事件的钩子，避免每个事件都等待超时。
             self.session.response_hook.store(false, Ordering::Relaxed);
-            self.pending.push_back(framed(&event));
+            self.pending.push_back(emit(&event));
             return;
         };
         match reply.get("event") {
             Some(Value::Null) => {}
-            Some(Value::String(replacement)) => self.pending.push_back(framed(replacement)),
-            _ => self.pending.push_back(framed(&event)),
+            Some(Value::String(replacement)) => self.pending.push_back(emit(replacement)),
+            _ => self.pending.push_back(emit(&event)),
         }
     }
 
     async fn drain_events(&mut self) {
+        if self.is_json_body.is_none() {
+            self.is_json_body = buffer_starts_with_json(&self.buffer);
+        }
+        if self.is_json_body == Some(true) {
+            return;
+        }
         while let Some((separator_index, separator_len)) = find_sse_separator(&self.buffer) {
             let event = String::from_utf8_lossy(&self.buffer[..separator_index]).into_owned();
             self.buffer.drain(..separator_index + separator_len);
-            self.process_event(event).await;
+            self.process_event(event, true).await;
         }
     }
 
@@ -264,7 +288,8 @@ impl<S> ResponseHookState<S> {
             return;
         }
         let event = String::from_utf8_lossy(&trailing).into_owned();
-        self.process_event(event).await;
+        let append_separator = self.is_json_body != Some(true);
+        self.process_event(event, append_separator).await;
     }
 }
 
@@ -319,9 +344,23 @@ where
                 buffer: Vec::new(),
                 pending: VecDeque::new(),
                 finished: false,
+                is_json_body: None,
             },
             |state| next_response_chunk::<S, T>(state),
         )),
         None => Box::pin(stream.map(|chunk| chunk.map(|bytes| bytes.as_ref().to_vec()))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::buffer_starts_with_json;
+
+    #[test]
+    fn json_body_detection_distinguishes_pretty_json_from_sse() {
+        assert_eq!(buffer_starts_with_json(b"  \n{\n\n  \"id\": 1\n}"), Some(true));
+        assert_eq!(buffer_starts_with_json(b"[{\"ok\":true}]"), Some(true));
+        assert_eq!(buffer_starts_with_json(b"data: {\"id\":1}\n\n"), Some(false));
+        assert_eq!(buffer_starts_with_json(b"   \r\n"), None);
     }
 }

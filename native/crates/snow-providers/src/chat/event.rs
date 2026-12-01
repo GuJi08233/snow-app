@@ -190,10 +190,31 @@ pub(super) fn process_chat_non_streaming_body(
     });
 }
 
-fn push_chat_message_content(value: Option<&Value>, content_chunks: &mut Vec<String>) {
+fn push_chat_message_content(
+    value: Option<&Value>,
+    content_chunks: &mut Vec<String>,
+    thinking_chunks: &mut Vec<String>,
+    capture_thinking_parts: bool,
+) {
     match value {
         Some(Value::Array(parts)) => {
             for part in parts {
+                let part_type = part.get("type").and_then(Value::as_str).unwrap_or_default();
+                if matches!(
+                    part_type,
+                    "thinking" | "reasoning" | "reasoning_text" | "summary_text" | "redacted_thinking"
+                ) {
+                    if capture_thinking_parts && part_type != "redacted_thinking" {
+                        push_trimmed_string(
+                            part.get("thinking")
+                                .or_else(|| part.get("reasoning"))
+                                .or_else(|| part.get("text"))
+                                .or_else(|| part.get("summary")),
+                            thinking_chunks,
+                        );
+                    }
+                    continue;
+                }
                 push_trimmed_string(part.get("text"), content_chunks);
             }
         }
@@ -254,8 +275,14 @@ fn process_chat_completion_event(
             }
 
             if let Some(message) = choice.get("message") {
-                push_chat_message_content(message.get("content"), content_chunks);
+                let thinking_before = thinking_chunks.len();
                 push_reasoning_text(Some(message), thinking_chunks);
+                push_chat_message_content(
+                    message.get("content"),
+                    content_chunks,
+                    thinking_chunks,
+                    thinking_chunks.len() == thinking_before,
+                );
                 collect_tool_call_argument_delta(message, tool_args_delta);
                 collect_tool_calls(
                     message.get("tool_calls"),
@@ -550,5 +577,57 @@ mod tests {
 
         assert!(finished);
         assert_eq!(content.join(""), "Hi");
+    }
+
+    #[test]
+    fn chat_non_streaming_content_array_never_leaks_thinking_parts() {
+        let body = r#"{
+            "id": "chatcmpl-arr",
+            "model": "deepseek-reasoner",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": "Hidden CoT"},
+                        {"type": "reasoning", "text": "More CoT"},
+                        {"type": "text", "text": "Visible answer"}
+                    ]
+                },
+                "finish_reason": "stop"
+            }]
+        }"#;
+        let mut content = Vec::new();
+        let mut thinking = Vec::new();
+        let mut tool_calls = Vec::new();
+        let mut positions = HashMap::new();
+        let mut id = String::new();
+        let mut model = String::new();
+        let mut status = String::from("completed");
+        let mut usage = ChatTokenUsage::default();
+        let mut tool_args = String::new();
+        let mut finished = false;
+        let mut finish_seen = false;
+        let mut failure = None;
+
+        process_chat_non_streaming_body(
+            body,
+            &mut content,
+            &mut thinking,
+            &mut tool_calls,
+            &mut positions,
+            &mut id,
+            &mut model,
+            &mut status,
+            &mut usage,
+            &mut tool_args,
+            &mut finished,
+            &mut finish_seen,
+            &mut failure,
+        );
+
+        assert!(finished);
+        assert_eq!(content.join(""), "Visible answer");
+        assert_eq!(thinking.join(""), "Hidden CoTMore CoT");
     }
 }

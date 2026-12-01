@@ -2682,6 +2682,11 @@ export const zhTW = {
   "settings.apiSupportsStream": "支援串流",
   "settings.apiSupportsStreamHint":
     "開啟後 LLM 請求使用串流傳輸（SSE / WebSocket）即時輸出；關閉後改為非串流單次 JSON 請求回傳完整結果。",
+  "settings.apiSupportsStreamCodexLocked":
+    "ChatGPT Codex OAuth 伺服器端強制要求串流傳輸，此檔案無法切換為非串流。",
+  "settings.apiSupportsStreamAnthropicMaxTokensWarning":
+    "Anthropic 介面在 max_tokens 較大（通常超過約 21k，包括 Claude OAuth 預設 128k）時會拒絕非串流請求；建議調低 max_tokens 或保持開啟串流。",
+  "settings.apiNonStreamingBadge": "非串流",
   "settings.apiSupportsVision": "支援視覺",
   "settings.apiVisionBaseUrl": "視覺 Base URL",
   "settings.apiVisionApiKey": "視覺 API Key",

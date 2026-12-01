@@ -718,6 +718,8 @@ pub async fn store_manual_tool_exchange(
             total_duration_ms: None,
             is_streaming: None,
             stream_token_count: None,
+            thinking_token_count: None,
+            thinking_duration_ms: None,
         })
     })
     .await

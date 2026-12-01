@@ -7,7 +7,7 @@ use napi::bindgen_prelude::*;
 use serde_json::{json, Value};
 
 use crate::api::config::{
-    config_json_supports_stream, effective_max_tokens, normalize_base_url, resolve_advanced_model,
+    config_supports_stream, effective_max_tokens, normalize_base_url, resolve_advanced_model,
     resolve_sdk_api_base_url, DEFAULT_GEMINI_BASE_URL, DEFAULT_OPENAI_BASE_URL,
 };
 use crate::api::conversation::tool_messages::{
@@ -43,7 +43,7 @@ pub fn resolve_gemini_endpoint(
         resolve_sdk_api_base_url(&base_url, &api_config.base_url_mode)
     };
 
-    let supports_stream = config_json_supports_stream(&api_config.config_json);
+    let supports_stream = config_supports_stream(api_config);
 
     if api_config.base_url_mode == "endpoint"
         && (resolved_base.contains(":generateContent")

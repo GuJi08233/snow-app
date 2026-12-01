@@ -54,8 +54,74 @@ pub enum SseStreamEnd<E> {
     ProviderTerminal,
     ReadError(E),
     UnexpectedEof,
+    /// Non-streaming HTTP 200 body completed EOF with non-empty data, but
+    /// could not be parsed as a terminal provider response (e.g. HTML error
+    /// page or unrecognized JSON envelope). Carries a bounded raw preview.
+    UnexpectedBody(String),
+    /// Non-streaming response body exceeded [`MAX_NON_STREAM_BODY_BYTES`].
+    /// Must fail fast instead of retrying repeated oversized downloads.
+    BodyTooLarge(usize),
     IdleTimeout,
     Cancelled,
+}
+
+/// Format a UTF-8 safe bounded preview of an unexpected response body for
+/// logs and surfaced errors.
+pub fn truncate_body_preview(body: &str, max_chars: usize) -> String {
+    let trimmed = body.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let head: String = trimmed.chars().take(max_chars).collect();
+    format!("{head}...")
+}
+
+/// Build the non-retriable error returned when a non-streaming HTTP body
+/// exceeds [`MAX_NON_STREAM_BODY_BYTES`].
+pub fn body_too_large_error(limit_bytes: usize) -> Error {
+    let limit_mib = limit_bytes / (1024 * 1024);
+    Error::from_reason(format!(
+        "Non-streaming response body exceeded the {limit_mib} MiB safety limit"
+    ))
+}
+
+/// Read an entire `reqwest::Response` body up to `max_bytes`, respecting an
+/// optional cancellation token. Fails fast with [`body_too_large_error`] if
+/// the upstream exceeds `max_bytes` rather than buffering unbounded memory.
+pub async fn read_bounded_response_bytes(
+    response: reqwest::Response,
+    max_bytes: usize,
+    cancel_token: Option<&CancellationToken>,
+    cancel_message: &str,
+) -> Result<Vec<u8>> {
+    let mut stream = response.bytes_stream();
+    let mut buffer = Vec::new();
+    loop {
+        let next = match cancel_token {
+            Some(token) => tokio::select! {
+                biased;
+                _ = token.cancelled() => {
+                    return Err(Error::from_reason(cancel_message.to_string()));
+                }
+                item = stream.next() => item,
+            },
+            None => stream.next().await,
+        };
+        match next {
+            Some(Ok(chunk)) => {
+                if buffer.len().saturating_add(chunk.len()) > max_bytes {
+                    return Err(body_too_large_error(max_bytes));
+                }
+                buffer.extend_from_slice(&chunk);
+            }
+            Some(Err(error)) => {
+                return Err(Error::from_reason(format!(
+                    "API response read failed: {error}"
+                )));
+            }
+            None => return Ok(buffer),
+        }
+    }
 }
 
 /// Consume SSE bytes until the Provider reports a terminal event or the
@@ -143,7 +209,7 @@ where
                 Some(Ok(chunk)) => {
                     let slice = chunk.as_ref();
                     if byte_buffer.len().saturating_add(slice.len()) > MAX_NON_STREAM_BODY_BYTES {
-                        return SseStreamEnd::UnexpectedEof;
+                        return SseStreamEnd::BodyTooLarge(MAX_NON_STREAM_BODY_BYTES);
                     }
                     byte_buffer.extend_from_slice(slice);
                 }
@@ -151,8 +217,14 @@ where
                 None => {
                     if !byte_buffer.is_empty() {
                         let body = String::from_utf8_lossy(&byte_buffer);
-                        if !body.trim().is_empty() && process_body(&body) {
-                            return SseStreamEnd::ProviderTerminal;
+                        let trimmed = body.trim();
+                        if !trimmed.is_empty() {
+                            if process_body(&body) {
+                                return SseStreamEnd::ProviderTerminal;
+                            }
+                            return SseStreamEnd::UnexpectedBody(truncate_body_preview(
+                                trimmed, 500,
+                            ));
                         }
                     }
                     return SseStreamEnd::UnexpectedEof;
@@ -425,10 +497,16 @@ pub async fn send_non_streaming_json_request(
             continue;
         }
 
-        let body_bytes = match response.bytes().await {
+        let body_bytes = match read_bounded_response_bytes(
+            response,
+            MAX_NON_STREAM_BODY_BYTES,
+            None,
+            "API request cancelled",
+        )
+        .await
+        {
             Ok(bytes) => bytes,
             Err(error) => {
-                let error = Error::from_reason(format!("API response read failed: {}", error));
                 if !should_retry(&error, attempt, retry_options) {
                     return Err(error);
                 }
@@ -463,7 +541,28 @@ pub async fn send_non_streaming_json_request(
                         received_any = true;
                     }
                     if !received_any {
-                        return Err(non_sse_response_error(&body));
+                        let error = non_sse_response_error(&body);
+                        if should_retry(&error, attempt, retry_options) {
+                            let backoff_ms = retry_backoff_ms(retry_options, attempt);
+                            log_retry_attempt_best_effort(
+                                func,
+                                provider,
+                                provider,
+                                "non_sse_response",
+                                attempt,
+                                endpoint,
+                                &error.reason,
+                                backoff_ms,
+                            )
+                            .await;
+                            attempt += 1;
+                            tokio::time::sleep(std::time::Duration::from_millis(
+                                backoff_ms.max(0) as u64,
+                            ))
+                            .await;
+                            continue;
+                        }
+                        return Err(error);
                     }
                 }
                 other => on_event(other)?,
@@ -491,7 +590,28 @@ pub async fn send_non_streaming_json_request(
             return Err(err);
         }
         if !received_any {
-            return Err(non_sse_response_error(&body));
+            let error = non_sse_response_error(&body);
+            if should_retry(&error, attempt, retry_options) {
+                let backoff_ms = retry_backoff_ms(retry_options, attempt);
+                log_retry_attempt_best_effort(
+                    func,
+                    provider,
+                    provider,
+                    "non_sse_response",
+                    attempt,
+                    endpoint,
+                    &error.reason,
+                    backoff_ms,
+                )
+                .await;
+                attempt += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(
+                    backoff_ms.max(0) as u64,
+                ))
+                .await;
+                continue;
+            }
+            return Err(error);
         }
         return Ok(());
     }
@@ -516,6 +636,35 @@ mod tests {
         .await;
         assert!(matches!(outcome, SseStreamEnd::ProviderTerminal));
         assert_eq!(captured, r#"{"choices":[{"message":{"content":"ok"}}]}"#);
+    }
+
+    #[tokio::test]
+    async fn read_non_streaming_body_returns_unexpected_body_snippet_on_unrecognized_payload() {
+        let chunks: Vec<std::result::Result<&[u8], std::io::Error>> =
+            vec![Ok(b"<html>502 Bad Gateway</html>")];
+        let mut s = stream::iter(chunks);
+        let cancel = CancellationToken::new();
+        let outcome = read_non_streaming_body(&mut s, &cancel, |_| false).await;
+        match outcome {
+            SseStreamEnd::UnexpectedBody(preview) => {
+                assert_eq!(preview, "<html>502 Bad Gateway</html>");
+            }
+            other => panic!("expected UnexpectedBody, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn read_non_streaming_body_fails_fast_on_oversized_payload() {
+        let chunk = vec![b'a'; 1024 * 1024];
+        let chunks: Vec<std::result::Result<Vec<u8>, std::io::Error>> =
+            (0..65).map(|_| Ok(chunk.clone())).collect();
+        let mut s = stream::iter(chunks);
+        let cancel = CancellationToken::new();
+        let outcome = read_non_streaming_body(&mut s, &cancel, |_| true).await;
+        assert!(matches!(
+            outcome,
+            SseStreamEnd::BodyTooLarge(MAX_NON_STREAM_BODY_BYTES)
+        ));
     }
 
     #[tokio::test]

@@ -382,8 +382,8 @@ export type ConversationSessionState = {
   /** Time to first token in milliseconds. 0 until the first content
    *  or thinking delta arrives, then frozen for the iteration. */
   streamTtftMs: number;
-  /** 本轮请求是否处于非流式模式（无增量 chunk，按完整响应统计吞吐与耗时）。 */
-  streamIsNonStreaming: boolean;
+  /** 本轮请求是否处于非流式模式（null = 首轮尚未返回，由配置预估；true/false = 后端权威结果）。 */
+  streamIsNonStreaming: boolean | null;
   /** 非流式模式下最近一次已完成响应的端到端耗时（毫秒）。 */
   streamLastResponseMs: number;
   /** TTFT of the first model iteration in the active run. */
@@ -1144,8 +1144,8 @@ export type UseChatConversationResult = {
   streamElapsedMs: number;
   /** Time to first token in milliseconds. */
   streamTtftMs: number;
-  /** 本轮请求是否处于非流式模式。 */
-  streamIsNonStreaming: boolean;
+  /** 本轮请求是否处于非流式模式（null = 首轮尚未返回，true/false = 后端权威值）。 */
+  streamIsNonStreaming: boolean | null;
   /** 非流式模式下最近一次已完成响应的耗时（毫秒）。 */
   streamLastResponseMs: number;
   /** TTFT captured from the first model iteration in the active run. */

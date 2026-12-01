@@ -7,8 +7,8 @@ use napi::bindgen_prelude::*;
 use serde_json::{json, Value};
 
 use crate::api::config::{
-    config_json_supports_stream, effective_max_tokens, normalize_base_url,
-    resolve_sdk_api_base_url, DEFAULT_OPENAI_BASE_URL,
+    config_supports_stream, effective_max_tokens, normalize_base_url, resolve_sdk_api_base_url,
+    DEFAULT_OPENAI_BASE_URL,
 };
 use crate::api::conversation::parse_chat_message_content;
 use crate::api::conversation::tool_messages::{
@@ -38,7 +38,7 @@ pub fn resolve_interactions_endpoint(api_config: &ApiConfigRecord, api_key: &str
         resolve_sdk_api_base_url(&base_url, &api_config.base_url_mode)
     };
 
-    let supports_stream = config_json_supports_stream(&api_config.config_json);
+    let supports_stream = config_supports_stream(api_config);
     let base_trimmed = resolved_base.trim_end_matches('/');
     if api_config.base_url_mode == "endpoint" && base_trimmed.contains("/interactions") {
         let mut url = base_trimmed.to_string();
@@ -167,7 +167,15 @@ pub(crate) fn build_interactions_payload(
         return Err(Error::from_reason("Chat message content is required"));
     }
 
-    let supports_stream = config_json_supports_stream(&api_config.config_json);
+    // endpoint 模式下若 URL 显式携带 alt=sse，则请求体保持 stream=true，
+    // 避免发出 `?alt=sse` + `"stream": false` 的冲突请求。
+    let supports_stream = if api_config.base_url_mode == "endpoint"
+        && api_config.base_url.contains("alt=sse")
+    {
+        true
+    } else {
+        config_supports_stream(api_config)
+    };
     let mut payload = json!({
         "model": clean_model,
         "stream": supports_stream,

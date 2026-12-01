@@ -23,8 +23,9 @@ use crate::api::retry::{
     StreamRecoveryDecision, StreamRecoveryOutcome, StreamTimeouts, EMPTY_RESPONSE_RETRY_ERROR,
 };
 use crate::api::oauth::plugin::response as plugin_response;
-use crate::api::request_proxy;
-use crate::api::sse::{read_non_streaming_body, read_sse_stream_until_terminal, SseStreamEnd};
+use crate::api::sse::{
+    body_too_large_error, read_non_streaming_body, read_sse_stream_until_terminal, SseStreamEnd,
+};
 use crate::storage::services::chat_conversations::ChatTokenUsage;
 
 pub(crate) struct ChatCompletionStreamResult {
@@ -44,6 +45,8 @@ pub(crate) struct ChatCompletionStreamResult {
     /// Wall-clock duration between the first and last thinking delta.
     pub thinking_duration_ms: i64,
     pub total_duration_ms: i64,
+    /// Actual streaming mode executed by this transport call.
+    pub is_streaming: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -60,7 +63,6 @@ pub(crate) async fn collect_chat_completions_stream(
     retry_options: &RetryOptions,
     stream_idle_timeout_sec: u64,
 ) -> Result<ChatCompletionStreamResult> {
-    let payload = request_proxy::transform_request("chat", payload).await;
     tool_guard.validate(&payload)?;
     let is_streaming = payload
         .get("stream")
@@ -158,6 +160,7 @@ pub(crate) async fn collect_chat_completions_stream(
                     thinking_token_count: thinking_tracker.token_count as i64,
                     thinking_duration_ms: thinking_tracker.duration_ms(),
                     total_duration_ms: stream_start.elapsed().as_millis() as i64,
+                    is_streaming,
                 });
             }
 
@@ -191,6 +194,7 @@ pub(crate) async fn collect_chat_completions_stream(
                             thinking_token_count: thinking_tracker.token_count as i64,
                             thinking_duration_ms: thinking_tracker.duration_ms(),
                             total_duration_ms: stream_start.elapsed().as_millis() as i64,
+                            is_streaming,
                         });
                     }
                     result = send_future => {
@@ -223,6 +227,7 @@ pub(crate) async fn collect_chat_completions_stream(
                             thinking_token_count: thinking_tracker.token_count as i64,
                             thinking_duration_ms: thinking_tracker.duration_ms(),
                             total_duration_ms: stream_start.elapsed().as_millis() as i64,
+                            is_streaming,
                         });
                     }
                     result = send_future => {
@@ -494,7 +499,11 @@ pub(crate) async fn collect_chat_completions_stream(
             break 'attempt_loop;
         }
 
-        let (cause, retry_error) = match stream_end {
+        if let SseStreamEnd::BodyTooLarge(limit) = stream_end {
+            return Err(body_too_large_error(limit));
+        }
+
+        let (cause, retry_error, is_unexpected_body) = match stream_end {
             SseStreamEnd::ProviderTerminal => {
                 debug_assert!(stream_finished);
                 if response_status != "length"
@@ -517,16 +526,26 @@ pub(crate) async fn collect_chat_completions_stream(
                 recovery_outcome = None;
                 break 'attempt_loop;
             }
-            SseStreamEnd::ReadError(error) => (StreamEndCause::ReadError, error.to_string()),
+            SseStreamEnd::ReadError(error) => {
+                (StreamEndCause::ReadError, error.to_string(), false)
+            }
             SseStreamEnd::UnexpectedEof => (
                 StreamEndCause::UnexpectedEof,
                 "Stream ended before a Chat terminal event".to_string(),
+                false,
             ),
-            SseStreamEnd::IdleTimeout => {
-                (StreamEndCause::IdleTimeout, timeouts.read_timeout_reason())
-            }
-            SseStreamEnd::Cancelled => {
-                unreachable!("cancelled stream is finalized before recovery")
+            SseStreamEnd::UnexpectedBody(preview) => (
+                StreamEndCause::UnexpectedEof,
+                format!("Unexpected non-streaming Chat body (no terminal payload): {preview}"),
+                true,
+            ),
+            SseStreamEnd::IdleTimeout => (
+                StreamEndCause::IdleTimeout,
+                timeouts.read_timeout_reason(),
+                false,
+            ),
+            SseStreamEnd::Cancelled | SseStreamEnd::BodyTooLarge(_) => {
+                unreachable!("cancelled and body-size errors are finalized before recovery")
             }
         };
         let progress = StreamAttemptProgress {
@@ -629,6 +648,11 @@ pub(crate) async fn collect_chat_completions_stream(
             }
             StreamRecoveryDecision::KeepUsablePartial
             | StreamRecoveryDecision::SurfaceInterrupted => {
+                if is_unexpected_body
+                    && matches!(decision, StreamRecoveryDecision::SurfaceInterrupted)
+                {
+                    return Err(Error::from_reason(retry_error));
+                }
                 response_status = String::from("incomplete");
                 interruption_reason = Some(cause.interruption_reason());
                 recovery_outcome = decision.recovery_outcome();
@@ -692,6 +716,7 @@ pub(crate) async fn collect_chat_completions_stream(
         thinking_token_count: thinking_tracker.token_count as i64,
         thinking_duration_ms: thinking_tracker.duration_ms(),
         total_duration_ms: stream_start.elapsed().as_millis() as i64,
+        is_streaming,
     })
 }
 

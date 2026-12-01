@@ -115,22 +115,41 @@ async fn request_correction_response(
     )?;
     let user_content = build_correction_user_content(request);
 
-    let text = tokio::select! {
-        biased;
-        _ = cancel_token.cancelled() => {
-            return Err(Error::from_reason(CANCELLED_ERROR));
+    let supports_stream = crate::api::config::config_supports_stream(&api_config);
+    let text = if supports_stream {
+        tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => {
+                return Err(Error::from_reason(CANCELLED_ERROR));
+            }
+            result = tokio::time::timeout(
+                std::time::Duration::from_secs(60),
+                request_correction_text(
+                    database_path,
+                    api_config,
+                    custom_headers,
+                    &model,
+                    &user_content,
+                    cancel_token.clone(),
+                ),
+            ) => result.map_err(|_| Error::from_reason("Tool correction request timed out."))??,
         }
-        result = tokio::time::timeout(
-            std::time::Duration::from_secs(60),
-            request_correction_text(
+    } else {
+        // 非流式不做客户端超时截断，保留取消优先等待服务端返回。
+        tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => {
+                return Err(Error::from_reason(CANCELLED_ERROR));
+            }
+            result = request_correction_text(
                 database_path,
                 api_config,
                 custom_headers,
                 &model,
                 &user_content,
                 cancel_token.clone(),
-            ),
-        ) => result.map_err(|_| Error::from_reason("Tool correction request timed out."))??,
+            ) => result?,
+        }
     };
 
     if cancel_token.is_cancelled() {

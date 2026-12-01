@@ -20,6 +20,7 @@ import {
   ENABLED_STATUS_LABEL,
 } from "./apiSettingsConstants";
 import { filterApiConfigs } from "./apiSettingsSearch";
+import { extractEffectiveSupportsStream } from "./apiSettingsUtils";
 import {
   useApiConfigReorder,
   API_CONFIG_ROW_ATTRIBUTE,
@@ -318,9 +319,18 @@ export function ApiSettingsTable({
                       />
                     </td>
                     <td>
-                      <span className="badge method">
-                        {config.requestMethod}
-                      </span>
+                      <div className="api-settings-method-badges">
+                        <span className="badge method">
+                          {config.requestMethod}
+                        </span>
+                        {!extractEffectiveSupportsStream(config) && (
+                          <span className="badge non-stream">
+                            {t("settings.apiNonStreamingBadge", {
+                              defaultValue: "Non-stream",
+                            })}
+                          </span>
+                        )}
+                      </div>
                     </td>
                     <td className="api-settings-table-actions-col">
                       <div className="api-settings-table-actions">

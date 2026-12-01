@@ -29,7 +29,7 @@ import { useRollbackPicker } from "./useRollbackPicker";
 import { useReplyPrediction } from "./useReplyPrediction";
 import { PendingMessages } from "./PendingMessages";
 import { StreamMetrics } from "./StreamMetrics";
-import { extractSupportsStreamFromConfigJson } from "../../sidebar/apiSettings/apiSettingsUtils";
+import { extractEffectiveSupportsStream } from "../../sidebar/apiSettings/apiSettingsUtils";
 import { useChatConversationContext } from "../chatMessages";
 import { useEscapeClose } from "../../../hooks/useEscapeClose";
 import { disarmEscapeAbort, requestEscapeAbort } from "./escapeAbortGuard";
@@ -962,14 +962,14 @@ export const ChatInputView = ({
               elapsedMs={streamElapsedMs}
               ttftMs={streamTtftMs}
               isNonStreaming={
-                streamIsNonStreaming ||
+                streamIsNonStreaming ??
                 (() => {
                   const target =
                     apiConfigs.find(
                       (c) => c.profileName === selectedApiProfile,
                     ) ?? apiConfigs.find((c) => c.isActive);
                   return target
-                    ? !extractSupportsStreamFromConfigJson(target.configJson)
+                    ? !extractEffectiveSupportsStream(target)
                     : false;
                 })()
               }

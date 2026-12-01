@@ -489,9 +489,12 @@ const buildMessageBlocks = (
     const thinkingActive = isThinkingDisplayActive(message);
     const summaryText = thinkingActive
       ? t("remote.message.thinkingActive")
-      : message.thinkingDurationMs
+      : (message.thinkingDurationMs ?? 0) > 0
         ? t("remote.message.thinkingDone", {
-            seconds: Math.max(1, Math.round(message.thinkingDurationMs / 1000)),
+            seconds: Math.max(
+              1,
+              Math.round((message.thinkingDurationMs ?? 0) / 1000),
+            ),
           })
         : t("remote.message.thinkingView");
     // 折叠头部的单行预览：仅思考进行中展示（参考桌面端 ThinkingBlock）。

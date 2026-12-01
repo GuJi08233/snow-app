@@ -337,6 +337,19 @@ pub fn antigravity_profile_metadata(config_json: &str) -> Option<OAuthProfileMet
         .filter(|metadata| metadata.provider == OAuthProviderId::Antigravity)
 }
 
+/// 判断该档案是否为 ChatGPT Codex OAuth 渠道（该上游后端强制要求 `stream: true`）。
+pub fn is_codex_oauth_profile(config_json: &str, base_url: &str, source: &str) -> bool {
+    if source.trim().eq_ignore_ascii_case("oauth-codex") {
+        return true;
+    }
+    if OAuthProfileMetadata::from_config_json(config_json)
+        .is_some_and(|metadata| metadata.provider == OAuthProviderId::Codex)
+    {
+        return true;
+    }
+    detect_provider_from_base_url(base_url) == Some(OAuthProviderId::Codex)
+}
+
 fn read_string(object: &serde_json::Map<String, Value>, key: &str) -> String {
     object
         .get(key)

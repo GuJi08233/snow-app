@@ -58,7 +58,7 @@ Snow App 通过 **API 档案（Profile）** 管理模型服务商的接入信息
 
 ### 可选配置
 
-- **支持流式（`supportsStream`）**：默认开启，使用 SSE / WebSocket 流式返回；关闭后该档案的对话与辅助 LLM 请求均切换为非流式单次 JSON 请求（此时 Responses WebSocket 模式不生效），且不做客户端超时截断，改用保活 Ping（`nonStreamKeepAliveSec`，默认 90 秒）维持长连接；
+- **支持流式（`supportsStream`）**：默认开启，使用 SSE / WebSocket 流式返回；关闭后该档案的对话与辅助 LLM 请求均切换为非流式单次 JSON 请求（此时 Responses WebSocket 模式不生效），且不做客户端超时截断（回复预测的 30 秒联想上限与 OAuth 插件自定义 `fetch` 钩子的 600 秒上限除外），改用保活 Ping（`nonStreamKeepAliveSec`，默认 90 秒）维持长连接。注意：ChatGPT Codex OAuth 服务端强制要求流式传输，该档案始终保持开启；Anthropic 在 `max_tokens` 较大（通常超过约 21k，含 Claude OAuth 默认 128k）时会拒绝非流式请求；
 - **系统提示词**：从已保存的系统提示词中选择，也可继承全局档案设置；
 - **自定义请求头方案**：选择 `custom-headers.json` 中定义的 scheme，
   可选"继承全局"或"不使用"；

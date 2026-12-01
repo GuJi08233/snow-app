@@ -261,7 +261,7 @@ fn read_config_json_non_stream_keep_alive_sec(config_json: &str) -> Option<i64> 
 }
 
 /// 当导入项顶层显式提供 `supportsStream` / `nonStreamKeepAliveSec` 时，同步写入
-/// `config_json.snowcfg`（若 `config_json` 缺失或未包含该字段），兼容手写/精简导入文档。
+/// `config_json.snowcfg`（顶层显式值优先于 `config_json` 中的旧值，兼容手写或编辑后的导入文档）。
 fn merge_transfer_stream_fields(
     config_json: String,
     top_level_supports_stream: Option<bool>,
@@ -283,14 +283,10 @@ fn merge_transfer_stream_fields(
         }
         if let Some(snowcfg_obj) = snowcfg.as_object_mut() {
             if let Some(supports_stream) = top_level_supports_stream {
-                snowcfg_obj
-                    .entry("supportsStream".to_string())
-                    .or_insert_with(|| json!(supports_stream));
+                snowcfg_obj.insert("supportsStream".to_string(), json!(supports_stream));
             }
             if let Some(keep_alive_sec) = top_level_keep_alive_sec {
-                snowcfg_obj
-                    .entry("nonStreamKeepAliveSec".to_string())
-                    .or_insert_with(|| json!(keep_alive_sec));
+                snowcfg_obj.insert("nonStreamKeepAliveSec".to_string(), json!(keep_alive_sec));
             }
         }
     }
@@ -539,5 +535,22 @@ fn read_i32(object: &Map<String, Value>, key: &str) -> Option<i32> {
         Value::Number(number) => number.as_i64().and_then(|value| i32::try_from(value).ok()),
         Value::String(text) => text.trim().parse::<i32>().ok(),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn top_level_stream_fields_override_stale_config_json_values() {
+        let merged = merge_transfer_stream_fields(
+            r#"{"snowcfg":{"supportsStream":true,"nonStreamKeepAliveSec":90}}"#.to_string(),
+            Some(false),
+            Some(45),
+        );
+        let parsed: Value = serde_json::from_str(&merged).expect("valid json");
+        assert_eq!(parsed["snowcfg"]["supportsStream"], json!(false));
+        assert_eq!(parsed["snowcfg"]["nonStreamKeepAliveSec"], json!(45));
     }
 }

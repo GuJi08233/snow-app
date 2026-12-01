@@ -1108,6 +1108,13 @@ pub(super) async fn collect_streaming_response_ws(
                 StreamEndCause::UnexpectedEof,
                 "WebSocket closed before a Responses terminal event".to_string(),
             ),
+            SseStreamEnd::UnexpectedBody(preview) => (
+                StreamEndCause::UnexpectedEof,
+                format!("Unexpected Responses body: {preview}"),
+            ),
+            SseStreamEnd::BodyTooLarge(limit) => {
+                return Err(crate::api::sse::body_too_large_error(limit));
+            }
             SseStreamEnd::IdleTimeout => {
                 (StreamEndCause::IdleTimeout, timeouts.read_timeout_reason())
             }
@@ -1222,6 +1229,7 @@ pub(super) async fn collect_streaming_response_ws(
         recovery_outcome,
         &progress.thinking,
         progress.started_at,
+        true,
     ))
 }
 

@@ -9050,6 +9050,25 @@ body.is-panel-resizing * {
   font-family: var(--font-mono);
 }
 
+.api-settings-method-badges {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.api-settings-table .badge.non-stream {
+  background: var(--bg-tertiary);
+  color: var(--text-secondary);
+  border: 1px solid var(--border-subtle);
+  font-size: 10.5px;
+}
+
+.api-settings-field .api-settings-field-hint.is-warning {
+  color: var(--warning, #d97706);
+  line-height: 1.4;
+}
+
 .api-settings-table .badge.clickable {
   cursor: pointer;
   border: none;

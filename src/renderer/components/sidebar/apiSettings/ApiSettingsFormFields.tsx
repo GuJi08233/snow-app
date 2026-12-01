@@ -38,7 +38,11 @@ import {
   TOOL_RESULT_LIMIT_STEP_PERCENT,
   normalizeToolResultLimitPercent,
 } from "./toolResultLimit";
-import { resolveThinkingValue } from "./apiSettingsUtils";
+import {
+  isCodexOAuthProfile,
+  parseOptionalInteger,
+  resolveThinkingValue,
+} from "./apiSettingsUtils";
 import type {
   ApiConfigRecord,
   Model,
@@ -179,6 +183,18 @@ export function ApiSettingsFormFields({
 
   // 已保存档案的名称：OAuth 档案由主进程按名读取库内最新 token，不使用编辑框里的旧快照
   const savedProfileName = savedConfig?.profileName;
+  const isCodexOAuth = isCodexOAuthProfile(
+    data.configJson,
+    data.baseUrl,
+    savedConfig?.source,
+  );
+  const effectiveSupportsStream = isCodexOAuth || data.supportsStream;
+  const parsedMaxTokens = parseOptionalInteger(data.maxTokens);
+  const showAnthropicNonStreamMaxTokensWarning =
+    data.requestMethod === "anthropic" &&
+    !effectiveSupportsStream &&
+    ((parsedMaxTokens !== null && parsedMaxTokens > 16384) ||
+      savedConfig?.source === "oauth-anthropic");
 
   const loadModelOptions = useCallback(
     async (field: ModelField, force = false) => {
@@ -573,10 +589,17 @@ export function ApiSettingsFormFields({
           </label>
           <div className="api-settings-field">
             <ApiSettingsFieldLabel
-              hint={t("settings.apiSupportsStreamHint", {
-                defaultValue:
-                  "When enabled, LLM requests stream responses incrementally (SSE / WebSocket). Disable to use non-streaming single-response JSON requests.",
-              })}
+              hint={
+                isCodexOAuth
+                  ? t("settings.apiSupportsStreamCodexLocked", {
+                      defaultValue:
+                        "ChatGPT Codex OAuth requires streaming on the server side; non-streaming mode cannot be enabled for this profile.",
+                    })
+                  : t("settings.apiSupportsStreamHint", {
+                      defaultValue:
+                        "When enabled, LLM requests stream responses incrementally (SSE / WebSocket). Disable to use non-streaming single-response JSON requests.",
+                    })
+              }
             >
               {t("settings.apiSupportsStream", {
                 defaultValue: "Supports streaming",
@@ -585,20 +608,28 @@ export function ApiSettingsFormFields({
             <label className="toggle-switch">
               <input
                 type="checkbox"
-                checked={data.supportsStream}
+                checked={effectiveSupportsStream}
                 onChange={changeField("supportsStream")}
-                disabled={disabled}
+                disabled={disabled || isCodexOAuth}
                 hidden
               />
               <span className="toggle-slider" />
               <span>
                 {t(
-                  data.supportsStream
+                  effectiveSupportsStream
                     ? "settings.enabled"
                     : "settings.disabled",
                 )}
               </span>
             </label>
+            {showAnthropicNonStreamMaxTokensWarning && (
+              <span className="api-settings-field-hint is-warning">
+                {t("settings.apiSupportsStreamAnthropicMaxTokensWarning", {
+                  defaultValue:
+                    "Anthropic rejects non-streaming requests when max_tokens is large (typically > ~21k, including Claude OAuth's 128k default). Lower max_tokens or keep streaming enabled.",
+                })}
+              </span>
+            )}
           </div>
           {(data.requestMethod === "gemini" ||
             data.requestMethod === "interactions") && (
@@ -690,15 +721,15 @@ export function ApiSettingsFormFields({
                 <label className="toggle-switch">
                   <input
                     type="checkbox"
-                    checked={data.supportsStream && data.responsesWebSocket}
+                    checked={effectiveSupportsStream && data.responsesWebSocket}
                     onChange={changeField("responsesWebSocket")}
-                    disabled={disabled || !data.supportsStream}
+                    disabled={disabled || !effectiveSupportsStream}
                     hidden
                   />
                   <span className="toggle-slider" />
                   <span>
                     {t(
-                      data.supportsStream && data.responsesWebSocket
+                      effectiveSupportsStream && data.responsesWebSocket
                         ? "settings.enabled"
                         : "settings.disabled",
                     )}
@@ -1207,7 +1238,7 @@ export function ApiSettingsFormFields({
           {t("settings.formRuntime", { defaultValue: "Runtime" })}
         </strong>
         <div className="api-settings-form-grid">
-          {data.supportsStream ? (
+          {effectiveSupportsStream ? (
             <label className="api-settings-field">
               <ApiSettingsFieldLabel>
                 {t("settings.apiStreamIdleTimeout", {
@@ -1285,7 +1316,7 @@ export function ApiSettingsFormFields({
           <label className="api-settings-field">
             <ApiSettingsFieldLabel
               hint={
-                data.supportsStream
+                effectiveSupportsStream
                   ? undefined
                   : t("settings.apiPartialRetryNonStreamHint", {
                       defaultValue:
@@ -1303,7 +1334,7 @@ export function ApiSettingsFormFields({
               placeholder="1000"
               type="number"
               min={0}
-              disabled={disabled || !data.supportsStream}
+              disabled={disabled || !effectiveSupportsStream}
             />
           </label>
           <div className="api-settings-field api-settings-auto-compress-field">

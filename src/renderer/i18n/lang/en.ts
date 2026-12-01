@@ -2831,6 +2831,11 @@ export const en = {
   "settings.apiSupportsStream": "Supports streaming",
   "settings.apiSupportsStreamHint":
     "When enabled, LLM requests stream responses incrementally (SSE / WebSocket). Disable to use non-streaming single-response JSON requests.",
+  "settings.apiSupportsStreamCodexLocked":
+    "ChatGPT Codex OAuth requires streaming on the server side; non-streaming mode cannot be enabled for this profile.",
+  "settings.apiSupportsStreamAnthropicMaxTokensWarning":
+    "Anthropic rejects non-streaming requests when max_tokens is large (typically > ~21k, including Claude OAuth's 128k default). Lower max_tokens or keep streaming enabled.",
+  "settings.apiNonStreamingBadge": "Non-stream",
   "settings.apiSupportsVision": "Supports vision",
   "settings.apiVisionBaseUrl": "Vision Base URL",
   "settings.apiVisionApiKey": "Vision API key",

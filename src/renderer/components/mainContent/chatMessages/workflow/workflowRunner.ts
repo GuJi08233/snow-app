@@ -50,6 +50,7 @@ import { injectSessionIdIntoToolArgs } from "../utils/toolSessionMetadata";
 import {
   accumulateRunTokenUsage,
   recordCompletedIterationMetrics,
+  resolveResponseThinkingStats,
   bindPersistedAssistantRecordId,
   createAwaitHookDecision,
   createStreamChunkHandler,
@@ -2251,6 +2252,7 @@ export function createWorkflowRunner(
                 finalizeMessage(assistantMessageId, {
                   content: response.content || "",
                   thinking: response.thinking || undefined,
+                  ...resolveResponseThinkingStats(response),
                   status: "sent",
                   responseId: response.id || undefined,
                   model: response.model || undefined,
@@ -2282,6 +2284,7 @@ export function createWorkflowRunner(
             finalizeMessage(assistantMessageId, {
               content: response.content || "",
               thinking: response.thinking || undefined,
+              ...resolveResponseThinkingStats(response),
               status: "sent",
               responseId: response.id || undefined,
               model: response.model || undefined,
@@ -2309,6 +2312,7 @@ export function createWorkflowRunner(
           finalizeMessage(assistantMessageId, {
             content: response.content || "",
             thinking: response.thinking || undefined,
+            ...resolveResponseThinkingStats(response),
             status: "sent",
             responseId: response.id || undefined,
             model: response.model || undefined,
