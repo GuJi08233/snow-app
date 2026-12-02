@@ -17,6 +17,7 @@ import {
 } from "../utils/conversationHelpers";
 import { appendHookExecutionToMessage, runHook } from "./hookOutcome";
 import { isBackgroundCompactionRunning } from "../utils/autoCompaction";
+import { mergeMessageRecordRefs } from "../utils/messageWindow";
 import {
   demotePendingSteering,
   takeNextQueuedMessage,
@@ -238,14 +239,24 @@ export const useCompaction = (ctx: ConversationContextValue) => {
             beforeCompressContext,
           );
           if (compressHookResult) {
+            const compressOutcome = compressHookResult.outcome;
+            // deny 与 abort 一样中止压缩；记录改用 abort，避免显示成单次调用拒绝。
+            const compressRecord =
+              compressOutcome.kind === "deny"
+                ? {
+                    ...compressHookResult.record,
+                    status: "abort" as const,
+                    blockMessage: compressOutcome.message,
+                  }
+                : compressHookResult.record;
             ctx.updateSessionMessages(conversationId, (currentMessages) =>
-              appendHookExecutionToMessage(
-                currentMessages,
-                compressHookResult.record,
-              ),
+              appendHookExecutionToMessage(currentMessages, compressRecord),
             );
-            if (compressHookResult.outcome.kind === "abort") {
-              throw new Error(compressHookResult.outcome.message);
+            if (
+              compressOutcome.kind === "abort" ||
+              compressOutcome.kind === "deny"
+            ) {
+              throw new Error(compressOutcome.message);
             }
           }
         } catch (hookError) {
@@ -378,11 +389,30 @@ export const useCompaction = (ctx: ConversationContextValue) => {
         });
         const latestRecords =
           await window.snow.listChatMessages(conversationId);
-        ctx.updateSessionField(
-          conversationId,
-          "messageRecords",
-          toMessageRecordRefs(latestRecords),
+        // messageRecords 是窗口级记录引用，也是向前翻页游标的基准。全量覆盖会
+        // 让 olderCursorId 退化为会话起点，压缩后更早的历史再也翻不出来；
+        // 只把本次新落库的记录（压缩边界行等）按 id 合并进当前窗口。
+        const persistedIds = new Set(response.persistedUserMessageIds ?? []);
+        const appendedRefs = toMessageRecordRefs(
+          latestRecords.filter((record) => persistedIds.has(record.id)),
         );
+        if (appendedRefs.length > 0) {
+          ctx.setSessions((sessions) => {
+            const currentSession = sessions[conversationId];
+            if (!currentSession) return sessions;
+            const messageRecords = mergeMessageRecordRefs(
+              currentSession.messageRecords,
+              appendedRefs,
+            );
+            if (messageRecords === currentSession.messageRecords) {
+              return sessions;
+            }
+            return {
+              ...sessions,
+              [conversationId]: { ...currentSession, messageRecords },
+            };
+          });
+        }
         if (contextFold && !isBackground) {
           const foldedUsage = tokenUsageFromMessageRecords(latestRecords);
           if (foldedUsage) {
@@ -543,6 +573,7 @@ export const useCompaction = (ctx: ConversationContextValue) => {
       ctx.directoryPath,
       ctx.updateSessionField,
       ctx.updateSessionMessages,
+      ctx.setSessions,
       ctx.setCompactionPreview,
       ctx.setCompactionError,
       ctx.setIsCompacting,
